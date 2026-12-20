@@ -33,6 +33,6 @@ webkit2gtk = { version = "3", features = ["v2_38"] }
 [profile.release]
 panic = "abort"
 codegen-units = 1
-lto = true
+lto = "thin"
 opt-level = "s"
 strip = true

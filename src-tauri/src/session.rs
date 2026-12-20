@@ -32,15 +32,13 @@ const VIEWER_INIT_SCRIPT: &str = r#"
   window.__tailremoteInit = true;
 
   function triggerAction(action) {
-    try {
-      const frame = document.createElement('iframe');
-      frame.style.display = 'none';
-      frame.src = 'https://tailremote-action.invalid/' + action;
-      (document.body || document.documentElement).appendChild(frame);
-      setTimeout(() => frame.remove(), 80);
-    } catch (_) {
-      window.location.href = 'https://tailremote-action.invalid/' + action;
-    }
+    const prev = document.title;
+    document.title = '__TAILREMOTE_ACTION__:' + action + ':' + Date.now();
+    setTimeout(() => {
+      if (document.title.startsWith('__TAILREMOTE_ACTION__:')) {
+        document.title = prev;
+      }
+    }, 30);
   }
 
   window.addEventListener('keydown', (e) => {
@@ -60,9 +58,11 @@ const VIEWER_INIT_SCRIPT: &str = r#"
 
   function mountHud() {
     if (document.getElementById('tailremote-hud-host')) return;
+    const isTr = (navigator.language || '').toLowerCase().startsWith('tr');
     const host = document.createElement('div');
     host.id = 'tailremote-hud-host';
-    host.style.cssText = 'position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:2147483647;padding:0 16px 12px;pointer-events:auto;';
+    // Keep pointer-events disabled on wrapper so TailRemote's top-center controls never get blocked.
+    host.style.cssText = 'position:fixed;top:0;right:16px;z-index:2147483647;pointer-events:none;';
 
     const shadow = host.attachShadow({ mode: 'closed' });
     const bar = document.createElement('div');
@@ -72,7 +72,7 @@ const VIEWER_INIT_SCRIPT: &str = r#"
       'gap:8px',
       'padding:6px 10px',
       'border-radius:0 0 10px 10px',
-      'background:rgba(9,13,22,0.88)',
+      'background:rgba(9,13,22,0.9)',
       'border:1px solid rgba(148,163,184,0.28)',
       'border-top:none',
       'backdrop-filter:blur(8px)',
@@ -80,8 +80,10 @@ const VIEWER_INIT_SCRIPT: &str = r#"
       'font-size:12px',
       'color:#f1f5f9',
       'box-shadow:0 8px 24px rgba(0,0,0,0.45)',
-      'transform:translateY(-100%)',
+      'transform:translateY(-110%)',
       'opacity:0',
+      'visibility:hidden',
+      'pointer-events:none',
       'transition:transform 0.16s ease,opacity 0.16s ease'
     ].join(';');
 
@@ -98,28 +100,50 @@ const VIEWER_INIT_SCRIPT: &str = r#"
       return b;
     }
 
-    bar.appendChild(mkBtn('Tam Ekran (Ctrl+Shift+F)', '#1e293b', 'toggle-fullscreen'));
-    bar.appendChild(mkBtn('Bağlantıyı Kes (Ctrl+Shift+D)', '#dc2626', 'disconnect'));
+    bar.appendChild(mkBtn(isTr ? 'Tam Ekran (Ctrl+Shift+F)' : 'Fullscreen (Ctrl+Shift+F)', '#1e293b', 'toggle-fullscreen'));
+    bar.appendChild(mkBtn(isTr ? 'Kapat (Ctrl+Shift+D)' : 'Disconnect (Ctrl+Shift+D)', '#dc2626', 'disconnect'));
     shadow.appendChild(bar);
 
     let hideTimer = null;
+    let hoveringBar = false;
     const showBar = () => {
       if (hideTimer) clearTimeout(hideTimer);
+      bar.style.visibility = 'visible';
+      bar.style.pointerEvents = 'auto';
       bar.style.transform = 'translateY(0)';
       bar.style.opacity = '1';
     };
     const scheduleHide = () => {
+      if (hoveringBar) return;
       if (hideTimer) clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
-        bar.style.transform = 'translateY(-100%)';
+        if (hoveringBar) return;
+        bar.style.transform = 'translateY(-110%)';
         bar.style.opacity = '0';
-      }, 350);
+        bar.style.pointerEvents = 'none';
+        setTimeout(() => {
+          if (bar.style.opacity === '0') {
+            bar.style.visibility = 'hidden';
+          }
+        }, 180);
+      }, 450);
     };
 
-    host.addEventListener('mouseenter', showBar);
-    host.addEventListener('mouseleave', scheduleHide);
+    bar.addEventListener('mouseenter', () => {
+      hoveringBar = true;
+      showBar();
+    });
+    bar.addEventListener('mouseleave', () => {
+      hoveringBar = false;
+      scheduleHide();
+    });
     window.addEventListener('mousemove', (ev) => {
-      if (ev.clientY <= 6) showBar();
+      if (document.pointerLockElement) return;
+      if (ev.clientY <= 8 && ev.clientX >= window.innerWidth - 360) {
+        showBar();
+      } else if (!hoveringBar && bar.style.opacity === '1' && ev.clientY > 48) {
+        scheduleHide();
+      }
     }, { passive: true });
 
     (document.body || document.documentElement).appendChild(host);
@@ -426,6 +450,20 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
         .browser_accelerator_keys(false)
         .disable_drag_drop_handler()
         .initialization_script(VIEWER_INIT_SCRIPT)
+        .on_document_title_changed(|win, title| {
+            if let Some(rest) = title.strip_prefix("__TAILREMOTE_ACTION__:") {
+                let action = rest.split(':').next().unwrap_or("");
+                match action {
+                    "toggle-fullscreen" => {
+                        toggle_viewer_fullscreen(win.app_handle(), Some(win.label()));
+                    }
+                    "disconnect" => {
+                        disconnect_viewer(win.app_handle(), Some(win.label()));
+                    }
+                    _ => {}
+                }
+            }
+        })
         .on_navigation(move |url| {
             if url.host_str() == Some(ACTION_HOST) {
                 match url.path() {
