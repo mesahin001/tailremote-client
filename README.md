@@ -1,6 +1,8 @@
 # TailRemote Desktop Client
 
-**TailRemote Desktop Client** is a lightweight, high-performance native desktop launcher and viewer built with **Tauri v2** (Rust backend + clean TypeScript/CSS frontend) for connecting to [TailRemote](https://github.com/LewisOrton/tailremote) hosts without browser tabs, address bars, or fullscreen limitations.
+> **Disclaimer:** This is an unofficial, independent open-source desktop launcher for [TailRemote](https://github.com/LewisOrton/tailremote) hosts. It is not affiliated with or endorsed by TailRemote or Lewis Orton, and does not bundle or redistribute TailRemote server code.
+
+**TailRemote Desktop Client** is a lightweight, high-performance native desktop launcher and viewer built with **Tauri v2** (Rust backend + clean TypeScript/CSS frontend) for connecting to TailRemote hosts without browser tabs, address bars, or fullscreen limitations.
 
 Video and audio streaming run through TailRemote's native WebRTC / HEVC web interface using **WebView2 (Windows)**, **WKWebView (macOS)**, and **WebKitGTK (Linux)** hardware acceleration.
 
@@ -18,7 +20,7 @@ Video and audio streaming run through TailRemote's native WebRTC / HEVC web inte
 - **Native Remote Viewer Window:**
   - Opens a dedicated, address-bar-free window titled `TailRemote - <Host Name>`.
   - **Windows WebView2:** Uses an isolated `viewer-profile` data directory with `--ignore-certificate-errors`, `--autoplay-policy=no-user-gesture-required`, `--enable-features=PlatformHEVCDecoderSupport`, and disabled browser accelerator keys (`F5`, `F12`, `Ctrl+F`, etc.) so keys aren't hijacked during gaming/remote sessions.
-  - **Linux WebKitGTK:** Enables WebRTC (`enable-webrtc`), media streams, hardware acceleration, and self-signed TLS tolerance, and exits fullscreen cleanly with a recovery screen on load errors.
+  - **Linux WebKitGTK:** Enables WebRTC (`enable-webrtc`), media streams, hardware acceleration, and self-signed TLS tolerance, and exits fullscreen cleanly with a recovery screen on load errors. For plain `http://` LAN hosts (where WebKitGTK restricts `RTCPeerConnection` to Secure Contexts), the client automatically exposes a local `127.0.0.1` loopback bridge so WebRTC signaling works seamlessly while media flows peer-to-peer over LAN UDP.
   - **Permissions:** Automatically grants `Autoplay`, `PointerLock`, `ClipboardRead`, `Camera`, `Microphone`, `DisplayCapture`, `MediaKeySystemAccess`, `WindowManagement`, and `Notifications`.
 - **Game-Friendly Controls:**
   - `ESC` and `F11` pass straight through to the remote desktop / game.
@@ -117,7 +119,7 @@ Outputs:
 The included [build.yml](.github/workflows/build.yml) workflow runs on pushes to `main` / `master`, manual `workflow_dispatch`, and `v*` tags to build all targets in parallel:
 - **Windows (`windows-latest`):** `tailremote-client.exe`, NSIS `*-setup.exe`, `.msi`
 - **macOS (`macos-latest`):** Universal `.dmg` (Apple Silicon + Intel)
-- **Linux (`ubuntu-22.04`):** `tailremote-client`, `.deb`, `.AppImage`
+- **Linux (`ubuntu-22.04`):** `tailremote-desktop-linux-deb` (`.deb`, ~1.6 MB) and `tailremote-desktop-linux-appimage` (`.AppImage`, ~79 MB because it bundles WebKitGTK/GTK for universal distro portability)
 
 Build outputs are downloadable from the GitHub **Actions → Artifacts** tab (and automatically attached to **GitHub Releases** on `v*` tag pushes).
 

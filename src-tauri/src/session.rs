@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::webview::{PermissionKind, PermissionResponse};
@@ -161,6 +163,64 @@ const VIEWER_INIT_SCRIPT: &str = r#"
 pub struct SessionState {
     pub active_viewer_label: Mutex<Option<String>>,
     pub last_fullscreen_toggle: Mutex<Option<Instant>>,
+    #[cfg(target_os = "linux")]
+    pub loopback_proxies: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
+}
+
+#[cfg(target_os = "linux")]
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1"
+}
+
+#[cfg(target_os = "linux")]
+fn stop_loopback_proxy(app: &AppHandle, label: &str) {
+    if let Some(state) = app.try_state::<SessionState>() {
+        if let Ok(mut map) = state.loopback_proxies.lock() {
+            if let Some(handle) = map.remove(label) {
+                handle.abort();
+            }
+        }
+    }
+}
+
+/// WebKitGTK restricts `window.RTCPeerConnection` to Secure Contexts (`https://` or `127.0.0.1`/`localhost`).
+/// For plain `http://` LAN hosts on Linux, this local TCP bridge serves the signaling/page over `127.0.0.1`
+/// while WebRTC media UDP continues directly peer-to-peer over LAN.
+#[cfg(target_os = "linux")]
+async fn start_loopback_proxy(
+    app: &AppHandle,
+    label: &str,
+    remote_target: String,
+) -> Result<u16, String> {
+    stop_loopback_proxy(app, label);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Yerel loopback proxy başlatılamadı: {e}"))?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|e| format!("Yerel port alınamadı: {e}"))?
+        .port();
+
+    let handle = tauri::async_runtime::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let target = remote_target.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+
+    if let Some(state) = app.try_state::<SessionState>() {
+        if let Ok(mut map) = state.loopback_proxies.lock() {
+            map.insert(label.to_string(), handle);
+        }
+    }
+
+    Ok(local_port)
 }
 
 fn sanitize_viewer_label(host_id: &str) -> String {
@@ -334,6 +394,9 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
             }
         }
         WindowEvent::Destroyed => {
+            #[cfg(target_os = "linux")]
+            stop_loopback_proxy(app, label);
+
             let mut cleared = false;
             if let Some(state) = app.try_state::<SessionState>() {
                 if let Ok(mut guard) = state.active_viewer_label.lock() {
@@ -435,6 +498,19 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
         return Ok(());
     }
 
+    #[cfg(target_os = "linux")]
+    let target_url = if host.protocol == "http" && !is_loopback_host(&host.host) {
+        let local_port = start_loopback_proxy(&app, &label, host.socket_addr_string()).await?;
+        let path_suffix = host.path.as_deref().unwrap_or("");
+        let raw = format!("http://127.0.0.1:{local_port}{path_suffix}");
+        url::Url::parse(&raw).map_err(|e| {
+            stop_loopback_proxy(&app, &label);
+            format!("Geçersiz loopback URL ({raw}): {e}")
+        })?
+    } else {
+        target_url
+    };
+
     let window_title = format!("TailRemote - {}", host.name);
     let nav_app = app.clone();
     let nav_label = label.clone();
@@ -506,9 +582,11 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
             .additional_browser_args(VIEWER_WEBVIEW2_ARGS);
     }
 
-    let viewer = builder
-        .build()
-        .map_err(|e| format!("Uzak masaüstü penceresi açılamadı: {e}"))?;
+    let viewer = builder.build().map_err(|e| {
+        #[cfg(target_os = "linux")]
+        stop_loopback_proxy(&app, &label);
+        format!("Uzak masaüstü penceresi açılamadı: {e}")
+    })?;
 
     // Native Linux GTK + WebKitGTK hooks:
     // 1. Intercept Ctrl+Shift+F / Ctrl+Shift+D at the GTK window level (works on Wayland, X11, and error pages).

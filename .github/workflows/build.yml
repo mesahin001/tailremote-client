@@ -75,11 +75,30 @@ jobs:
       - name: Build Tauri application
         run: npm run tauri build -- ${{ matrix.args }}
 
-      - name: Upload build artifacts
+      - name: Upload build artifacts (Windows & macOS)
+        if: matrix.os != 'ubuntu-22.04'
         uses: actions/upload-artifact@v4
         with:
           name: tailremote-desktop-${{ matrix.name }}
           path: ${{ matrix.artifact_paths }}
+          if-no-files-found: error
+
+      - name: Upload Linux .deb artifact
+        if: matrix.os == 'ubuntu-22.04'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailremote-desktop-linux-deb
+          path: |
+            src-tauri/target/release/tailremote-client
+            src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: error
+
+      - name: Upload Linux .AppImage artifact
+        if: matrix.os == 'ubuntu-22.04'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailremote-desktop-linux-appimage
+          path: src-tauri/target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
 
       - name: Attach assets to GitHub Release
