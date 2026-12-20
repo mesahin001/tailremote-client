@@ -1,0 +1,38 @@
+[package]
+name = "tailremote-client"
+version = "0.1.0"
+description = "Lightweight native desktop launcher and WebRTC/HEVC viewer for TailRemote hosts"
+authors = ["TailRemote Desktop Client Contributors"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "tailremote_client_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "^2.12", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "time"] }
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-global-shortcut = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+gdk = "0.19"
+glib = "0.22"
+webkit2gtk = { version = "3", features = ["v2_38"] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

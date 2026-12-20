@@ -1,0 +1,17 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# OS / Editor / Local agent workspace
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.ijfw/
+ijfw/
