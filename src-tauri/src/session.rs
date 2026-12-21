@@ -1,8 +1,7 @@
-#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::webview::{PermissionKind, PermissionResponse};
+use tauri::webview::{DownloadEvent, PermissionKind, PermissionResponse};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -25,13 +24,16 @@ const PREFLIGHT_TIMEOUT_MS: u64 = 1800;
 #[cfg(target_os = "windows")]
 const VIEWER_WEBVIEW2_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --ignore-certificate-errors --autoplay-policy=no-user-gesture-required --enable-features=PlatformHEVCDecoderSupport";
 
-/// Injected into every viewer window so `Ctrl+Shift+F`, `Ctrl+Shift+D`, and a top-edge
-/// hover control bar work reliably across Wayland, X11, Windows, and macOS without
-/// interfering with `ESC` or `F11`.
-const VIEWER_INIT_SCRIPT: &str = r#"
+/// Injected into every viewer window so `Ctrl+Shift+F`, `Ctrl+Shift+D`, a top-right
+/// hover HUD (cursor visibility toggle, clipboard sync, file upload, fullscreen, disconnect),
+/// and optional client cursor/movement rendering work reliably across all platforms.
+const VIEWER_INIT_SCRIPT: &str = r###"
 (() => {
   if (window.__tailremoteInit) return;
   window.__tailremoteInit = true;
+
+  let showCursor = __TAILREMOTE_INITIAL_SHOW_CURSOR__;
+  const isTr = (navigator.language || '').toLowerCase().startsWith('tr');
 
   function triggerAction(action) {
     const prev = document.title;
@@ -58,23 +60,303 @@ const VIEWER_INIT_SCRIPT: &str = r#"
     }
   }, true);
 
+  let hudToastFn = null;
+  window.__tailremoteNotifyDownload = (fileName, success) => {
+    if (!hudToastFn) return;
+    if (success) {
+      const label = fileName ? fileName : (isTr ? 'Dosya' : 'File');
+      hudToastFn((isTr ? 'İndirildi: ' : 'Downloaded: ') + label, false);
+    } else {
+      hudToastFn(isTr ? 'İndirme başarısız' : 'Download failed', true);
+    }
+  };
+
+  let cursorObserver = null;
+  function applyCursorStyle(enabled) {
+    const styleId = 'tailremote-cursor-style';
+    let styleEl = document.getElementById(styleId);
+    if (enabled) {
+      if (!styleEl) {
+        styleEl = document.createElement('style');
+        styleEl.id = styleId;
+        styleEl.textContent =
+          'html, body, body *:not(button):not(a):not(input):not(textarea):not(select) { cursor: default !important; }';
+        (document.head || document.documentElement).appendChild(styleEl);
+      }
+      if (!cursorObserver && document.documentElement) {
+        cursorObserver = new MutationObserver((mutations) => {
+          if (!showCursor) return;
+          for (const m of mutations) {
+            const el = m.target;
+            if (
+              el &&
+              el.nodeType === 1 &&
+              el.id !== 'tailremote-hud-host' &&
+              el.id !== 'tailremote-cursor-overlay' &&
+              el.style &&
+              el.style.getPropertyValue('cursor') === 'none'
+            ) {
+              el.style.setProperty('cursor', 'default', 'important');
+            }
+          }
+        });
+        cursorObserver.observe(document.documentElement, {
+          attributes: true,
+          subtree: true,
+          attributeFilter: ['style'],
+        });
+      }
+    } else {
+      if (styleEl) styleEl.remove();
+      if (cursorObserver) {
+        cursorObserver.disconnect();
+        cursorObserver = null;
+      }
+    }
+  }
+
+  let cursorOverlayApi = null;
+  function mountCursorOverlay() {
+    if (cursorOverlayApi) return cursorOverlayApi;
+    if (document.getElementById('tailremote-cursor-overlay')) return null;
+
+    const host = document.createElement('div');
+    host.id = 'tailremote-cursor-overlay';
+    host.style.cssText =
+      'position:fixed;inset:0;z-index:2147483646;pointer-events:none;display:none;overflow:hidden;';
+
+    const shadow = host.attachShadow({ mode: 'closed' });
+    const style = document.createElement('style');
+    style.textContent = [
+      '.tr-ptr{position:fixed;top:0;left:0;pointer-events:none;will-change:transform,opacity;transition:opacity 0.2s ease;}',
+      '.tr-ring{width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;border:2px solid rgba(56,189,248,0.92);box-shadow:0 0 0 1px rgba(9,13,22,0.85),0 0 10px rgba(56,189,248,0.45);background:rgba(56,189,248,0.1);}',
+      '.tr-arrow{width:22px;height:22px;margin:0;filter:drop-shadow(0 1px 2px rgba(0,0,0,0.85));}',
+      '.tr-ripple{position:fixed;top:0;left:0;width:24px;height:24px;margin:-12px 0 0 -12px;border-radius:50%;border:2px solid rgba(56,189,248,0.95);pointer-events:none;animation:tr-pop 0.28s ease-out forwards;}',
+      '@keyframes tr-pop{0%{transform:translate3d(var(--rx),var(--ry),0) scale(0.5);opacity:0.95;}100%{transform:translate3d(var(--rx),var(--ry),0) scale(1.6);opacity:0;}}',
+    ].join('');
+
+    const ptr = document.createElement('div');
+    ptr.className = 'tr-ptr';
+    ptr.style.opacity = '0';
+
+    const ring = document.createElement('div');
+    ring.className = 'tr-ring';
+
+    const arrowSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    arrowSvg.setAttribute('viewBox', '0 0 24 24');
+    arrowSvg.setAttribute('class', 'tr-arrow');
+    arrowSvg.style.display = 'none';
+    const arrowPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    arrowPath.setAttribute('d', 'M4 2l14 10.5-6.2 1.3-3.2 6.2z');
+    arrowPath.setAttribute('fill', '#ffffff');
+    arrowPath.setAttribute('stroke', '#090d16');
+    arrowPath.setAttribute('stroke-width', '1.8');
+    arrowPath.setAttribute('stroke-linejoin', 'round');
+    arrowSvg.appendChild(arrowPath);
+
+    ptr.append(ring, arrowSvg);
+    shadow.append(style, ptr);
+    (document.documentElement || document.body).appendChild(host);
+
+    let px = Math.round(window.innerWidth / 2);
+    let py = Math.round(window.innerHeight / 2);
+    let idleTimer = null;
+
+    const renderPointer = (x, y) => {
+      px = Math.max(0, Math.min(window.innerWidth, x));
+      py = Math.max(0, Math.min(window.innerHeight, y));
+      const locked = Boolean(document.pointerLockElement);
+      ring.style.display = locked ? 'none' : 'block';
+      arrowSvg.style.display = locked ? 'block' : 'none';
+      ptr.style.transform = 'translate3d(' + px + 'px,' + py + 'px,0)';
+      ptr.style.opacity = '0.92';
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (showCursor) ptr.style.opacity = '0.45';
+      }, 2200);
+    };
+
+    const onMove = (ev) => {
+      if (!showCursor) return;
+      if (document.pointerLockElement) {
+        renderPointer(px + (ev.movementX || 0), py + (ev.movementY || 0));
+      } else if (typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+        renderPointer(ev.clientX, ev.clientY);
+      }
+    };
+
+    const onDown = (ev) => {
+      if (!showCursor) return;
+      const rx = document.pointerLockElement ? px : (typeof ev.clientX === 'number' ? ev.clientX : px);
+      const ry = document.pointerLockElement ? py : (typeof ev.clientY === 'number' ? ev.clientY : py);
+      renderPointer(rx, ry);
+      const ripple = document.createElement('div');
+      ripple.className = 'tr-ripple';
+      ripple.style.setProperty('--rx', rx + 'px');
+      ripple.style.setProperty('--ry', ry + 'px');
+      shadow.appendChild(ripple);
+      setTimeout(() => ripple.remove(), 300);
+    };
+
+    window.addEventListener('pointermove', onMove, { capture: true, passive: true });
+    window.addEventListener('mousemove', onMove, { capture: true, passive: true });
+    window.addEventListener('pointerdown', onDown, { capture: true, passive: true });
+
+    cursorOverlayApi = {
+      setEnabled(enabled) {
+        host.style.display = enabled ? 'block' : 'none';
+        if (enabled) {
+          renderPointer(px, py);
+        }
+      },
+    };
+    return cursorOverlayApi;
+  }
+
+  function syncCursorMode() {
+    applyCursorStyle(showCursor);
+    const overlay = mountCursorOverlay();
+    if (overlay) overlay.setEnabled(showCursor);
+  }
+
+  function getRemoteTarget() {
+    return (
+      document.querySelector('video, canvas, [data-stage], [tabindex]') ||
+      document.body ||
+      document.documentElement
+    );
+  }
+
+  function dispatchFilesToRemote(fileList) {
+    if (!fileList || fileList.length === 0) return 0;
+    const dt = new DataTransfer();
+    for (let i = 0; i < fileList.length; i++) {
+      dt.items.add(fileList[i]);
+    }
+    const target = getRemoteTarget();
+    const cx = Math.round(window.innerWidth / 2);
+    const cy = Math.round(window.innerHeight / 2);
+    const makeDragEvt = (type) => {
+      try {
+        return new DragEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          clientX: cx,
+          clientY: cy,
+          dataTransfer: dt,
+        });
+      } catch {
+        const ev = new Event(type, { bubbles: true, cancelable: true });
+        try {
+          Object.defineProperty(ev, 'dataTransfer', { value: dt });
+        } catch {}
+        return ev;
+      }
+    };
+    target.dispatchEvent(makeDragEvt('dragenter'));
+    target.dispatchEvent(makeDragEvt('dragover'));
+    target.dispatchEvent(makeDragEvt('drop'));
+    return dt.files.length;
+  }
+
+  function dispatchPasteText(text) {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    const target = getRemoteTarget();
+    if (target && typeof target.focus === 'function') {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {
+        target.focus();
+      }
+    }
+    let evt;
+    try {
+      evt = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+    } catch {
+      evt = new Event('paste', { bubbles: true, cancelable: true });
+    }
+    if (!evt.clipboardData) {
+      try {
+        Object.defineProperty(evt, 'clipboardData', { value: dt });
+      } catch {}
+    }
+    (document.activeElement || target || document).dispatchEvent(evt);
+  }
+
+  async function copyToLocalClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {}
+    }
+    try {
+      const tmp = document.createElement('textarea');
+      tmp.value = text;
+      tmp.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+      (document.body || document.documentElement).appendChild(tmp);
+      tmp.select();
+      const ok = document.execCommand('copy');
+      tmp.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function fetchRemoteClipboard() {
+    try {
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
+      const res = await fetch('/api/clipboard', {
+        method: 'GET',
+        credentials: 'same-origin',
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      if (timer) clearTimeout(timer);
+      if (res.ok) {
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = await res.json();
+          const val = data && (data.text ?? data.content ?? data.clipboard);
+          if (typeof val === 'string' && val.length > 0) return val;
+        } else {
+          const txt = await res.text();
+          if (txt && txt.length > 0) return txt;
+        }
+      }
+    } catch {}
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      try {
+        const txt = await navigator.clipboard.readText();
+        if (txt && txt.length > 0) return txt;
+      } catch {}
+    }
+    return '';
+  }
+
   function mountHud() {
     if (document.getElementById('tailremote-hud-host')) return;
-    const isTr = (navigator.language || '').toLowerCase().startsWith('tr');
     const host = document.createElement('div');
     host.id = 'tailremote-hud-host';
     // Keep pointer-events disabled on wrapper so TailRemote's top-center controls never get blocked.
-    host.style.cssText = 'position:fixed;top:0;right:16px;z-index:2147483647;pointer-events:none;';
+    host.style.cssText =
+      'position:fixed;top:0;right:16px;z-index:2147483647;pointer-events:none;display:flex;flex-direction:column;align-items:flex-end;gap:8px;';
 
     const shadow = host.attachShadow({ mode: 'closed' });
     const bar = document.createElement('div');
     bar.style.cssText = [
       'display:flex',
       'align-items:center',
-      'gap:8px',
-      'padding:6px 10px',
+      'gap:6px',
+      'padding:6px 9px',
       'border-radius:0 0 10px 10px',
-      'background:rgba(9,13,22,0.9)',
+      'background:rgba(9,13,22,0.92)',
       'border:1px solid rgba(148,163,184,0.28)',
       'border-top:none',
       'backdrop-filter:blur(8px)',
@@ -86,40 +368,237 @@ const VIEWER_INIT_SCRIPT: &str = r#"
       'opacity:0',
       'visibility:hidden',
       'pointer-events:none',
-      'transition:transform 0.16s ease,opacity 0.16s ease'
+      'transition:transform 0.16s ease,opacity 0.16s ease',
     ].join(';');
 
-    function mkBtn(text, bg, action) {
+    function mkBtn(text, bg, titleText) {
       const b = document.createElement('button');
       b.type = 'button';
       b.textContent = text;
-      b.style.cssText = 'border:1px solid rgba(148,163,184,0.25);border-radius:6px;padding:4px 9px;font-size:12px;font-weight:600;cursor:pointer;color:#f8fafc;background:' + bg + ';';
-      b.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        triggerAction(action);
-      });
+      if (titleText) b.title = titleText;
+      b.style.cssText =
+        'border:1px solid rgba(148,163,184,0.25);border-radius:6px;padding:4px 8px;font-size:12px;font-weight:600;cursor:pointer;color:#f8fafc;background:' +
+        bg +
+        ';white-space:nowrap;';
       return b;
     }
 
-    bar.appendChild(mkBtn(isTr ? 'Tam Ekran (Ctrl+Shift+F)' : 'Fullscreen (Ctrl+Shift+F)', '#1e293b', 'toggle-fullscreen'));
-    bar.appendChild(mkBtn(isTr ? 'Kapat (Ctrl+Shift+D)' : 'Disconnect (Ctrl+Shift+D)', '#dc2626', 'disconnect'));
-    shadow.appendChild(bar);
+    const cursorBtn = mkBtn('', '#1e293b', isTr ? 'Yerel fare imleci' : 'Local mouse cursor');
+    const syncCursorBtn = () => {
+      cursorBtn.textContent = isTr
+        ? showCursor
+          ? 'İmleç: Açık'
+          : 'İmleç: Kapalı'
+        : showCursor
+          ? 'Cursor: On'
+          : 'Cursor: Off';
+      cursorBtn.style.background = showCursor ? '#0369a1' : '#1e293b';
+      cursorBtn.style.borderColor = showCursor
+        ? 'rgba(56,189,248,0.65)'
+        : 'rgba(148,163,184,0.25)';
+    };
+    syncCursorBtn();
+    cursorBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      showCursor = !showCursor;
+      syncCursorBtn();
+      syncCursorMode();
+    });
+
+    const clipBtn = mkBtn(isTr ? 'Pano' : 'Clipboard', '#1e293b', isTr ? 'Kopyala / Yapıştır' : 'Copy / Paste');
+    const fileBtn = mkBtn(isTr ? 'Dosya Gönder' : 'Send File', '#1e293b', isTr ? 'Sunucuya dosya kopyala' : 'Upload files to server');
+    const fsBtn = mkBtn(isTr ? 'Tam Ekran' : 'Fullscreen', '#1e293b', 'Ctrl+Shift+F');
+    const dcBtn = mkBtn(isTr ? 'Kapat' : 'Disconnect', '#dc2626', 'Ctrl+Shift+D');
+
+    fsBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      triggerAction('toggle-fullscreen');
+    });
+    dcBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      triggerAction('disconnect');
+    });
+
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.multiple = true;
+    fileInput.style.display = 'none';
+    fileInput.addEventListener('change', () => {
+      if (fileInput.files && fileInput.files.length > 0) {
+        const count = dispatchFilesToRemote(fileInput.files);
+        showToast(
+          isTr ? count + ' dosya sunucuya aktarıldı' : 'Dispatched ' + count + ' file(s) to server',
+          false
+        );
+        fileInput.value = '';
+      }
+    });
+    fileBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      fileInput.click();
+    });
+
+    bar.append(cursorBtn, clipBtn, fileBtn, fsBtn, dcBtn);
+
+    // Clipboard drawer
+    let panelOpen = false;
+    const panel = document.createElement('div');
+    panel.style.cssText = [
+      'display:none',
+      'flex-direction:column',
+      'gap:8px',
+      'width:320px',
+      'padding:10px',
+      'border-radius:10px',
+      'background:rgba(9,13,22,0.95)',
+      'border:1px solid rgba(148,163,184,0.3)',
+      'backdrop-filter:blur(10px)',
+      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
+      'font-size:12px',
+      'color:#f1f5f9',
+      'box-shadow:0 12px 32px rgba(0,0,0,0.55)',
+      'pointer-events:auto',
+    ].join(';');
+
+    const clipArea = document.createElement('textarea');
+    clipArea.rows = 3;
+    clipArea.placeholder = isTr
+      ? 'Metin yapıştırın veya "Sunucudan Al"a basın...'
+      : 'Paste text here or click "Get from Server"...';
+    clipArea.style.cssText = [
+      'width:100%',
+      'box-sizing:border-box',
+      'resize:vertical',
+      'border-radius:6px',
+      'border:1px solid rgba(148,163,184,0.25)',
+      'background:#0c121e',
+      'color:#f1f5f9',
+      'padding:7px 8px',
+      'font-family:inherit',
+      'font-size:12px',
+      'outline:none',
+    ].join(';');
+    for (const evtName of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) {
+      clipArea.addEventListener(evtName, (ev) => ev.stopPropagation());
+    }
+
+    const panelActions = document.createElement('div');
+    panelActions.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;';
+
+    const sendClipBtn = mkBtn(isTr ? 'Sunucuya Gönder' : 'Send to Server', '#0284c7');
+    const getClipBtn = mkBtn(isTr ? 'Sunucudan Al' : 'Get from Server', '#1e293b');
+    const closePanelBtn = mkBtn(isTr ? 'Gizle' : 'Close', '#334155');
+
+    const setPanelOpen = (open) => {
+      panelOpen = open;
+      panel.style.display = open ? 'flex' : 'none';
+      if (open) {
+        showBar();
+        setTimeout(() => clipArea.focus(), 20);
+      } else {
+        scheduleHide();
+      }
+    };
+
+    clipBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setPanelOpen(!panelOpen);
+    });
+    closePanelBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setPanelOpen(false);
+    });
+
+    sendClipBtn.addEventListener('click', async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      let text = clipArea.value;
+      if (!text && navigator.clipboard && navigator.clipboard.readText) {
+        try {
+          text = await navigator.clipboard.readText();
+          if (text) clipArea.value = text;
+        } catch {}
+      }
+      if (!text) {
+        showToast(isTr ? 'Gönderilecek metin yok' : 'No text to send', true);
+        return;
+      }
+      await copyToLocalClipboard(text);
+      setPanelOpen(false);
+      dispatchPasteText(text);
+      showToast(isTr ? 'Uzak panoya gönderildi' : 'Sent to remote clipboard', false);
+    });
+
+    getClipBtn.addEventListener('click', async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const text = await fetchRemoteClipboard();
+      if (!text) {
+        showToast(isTr ? 'Uzak pano boş veya erişilemedi' : 'Remote clipboard empty or unavailable', true);
+        return;
+      }
+      clipArea.value = text;
+      const copied = await copyToLocalClipboard(text);
+      showToast(
+        copied
+          ? (isTr ? 'Yerel panoya kopyalandı' : 'Copied to local clipboard')
+          : (isTr ? 'Metin alındı (manuel kopyalayın)' : 'Fetched text (copy manually)'),
+        false
+      );
+    });
+
+    panelActions.append(getClipBtn, sendClipBtn, closePanelBtn);
+    panel.append(clipArea, panelActions);
+
+    const toastEl = document.createElement('div');
+    toastEl.style.cssText = [
+      'display:none',
+      'padding:7px 11px',
+      'border-radius:8px',
+      'background:rgba(15,23,42,0.94)',
+      'border:1px solid rgba(56,189,248,0.4)',
+      'color:#f1f5f9',
+      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
+      'font-size:12px',
+      'font-weight:500',
+      'box-shadow:0 8px 24px rgba(0,0,0,0.45)',
+      'pointer-events:none',
+    ].join(';');
+
+    let toastTimer = null;
+    function showToast(msg, isErr) {
+      toastEl.textContent = msg;
+      toastEl.style.borderColor = isErr ? 'rgba(239,68,68,0.65)' : 'rgba(56,189,248,0.45)';
+      toastEl.style.display = 'block';
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        toastEl.style.display = 'none';
+      }, 3200);
+    }
+    hudToastFn = showToast;
+
+    shadow.append(bar, panel, toastEl, fileInput);
 
     let hideTimer = null;
     let hoveringBar = false;
-    const showBar = () => {
+    function showBar() {
       if (hideTimer) clearTimeout(hideTimer);
       bar.style.visibility = 'visible';
       bar.style.pointerEvents = 'auto';
       bar.style.transform = 'translateY(0)';
       bar.style.opacity = '1';
-    };
-    const scheduleHide = () => {
-      if (hoveringBar) return;
+    }
+    function scheduleHide() {
+      if (hoveringBar || panelOpen) return;
       if (hideTimer) clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
-        if (hoveringBar) return;
+        if (hoveringBar || panelOpen) return;
         bar.style.transform = 'translateY(-110%)';
         bar.style.opacity = '0';
         bar.style.pointerEvents = 'none';
@@ -129,7 +608,7 @@ const VIEWER_INIT_SCRIPT: &str = r#"
           }
         }, 180);
       }, 450);
-    };
+    }
 
     bar.addEventListener('mouseenter', () => {
       hoveringBar = true;
@@ -139,16 +618,24 @@ const VIEWER_INIT_SCRIPT: &str = r#"
       hoveringBar = false;
       scheduleHide();
     });
+    panel.addEventListener('mouseenter', () => {
+      hoveringBar = true;
+    });
+    panel.addEventListener('mouseleave', () => {
+      hoveringBar = false;
+      scheduleHide();
+    });
     window.addEventListener('mousemove', (ev) => {
-      if (document.pointerLockElement) return;
-      if (ev.clientY <= 8 && ev.clientX >= window.innerWidth - 360) {
+      if (document.pointerLockElement || panelOpen) return;
+      if (ev.clientY <= 10 && ev.clientX >= window.innerWidth - 540) {
         showBar();
-      } else if (!hoveringBar && bar.style.opacity === '1' && ev.clientY > 48) {
+      } else if (!hoveringBar && bar.style.opacity === '1' && ev.clientY > 56) {
         scheduleHide();
       }
     }, { passive: true });
 
-    (document.body || document.documentElement).appendChild(host);
+    (document.documentElement || document.body).appendChild(host);
+    syncCursorMode();
   }
 
   if (document.readyState === 'loading') {
@@ -157,23 +644,20 @@ const VIEWER_INIT_SCRIPT: &str = r#"
     mountHud();
   }
 })();
-"#;
+"###;
 
 #[derive(Default)]
 pub struct SessionState {
     pub active_viewer_label: Mutex<Option<String>>,
     pub last_fullscreen_toggle: Mutex<Option<Instant>>,
-    #[cfg(target_os = "linux")]
     pub loopback_proxies: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
 }
 
-#[cfg(target_os = "linux")]
 fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1"
 }
 
-#[cfg(target_os = "linux")]
 fn stop_loopback_proxy(app: &AppHandle, label: &str) {
     if let Some(state) = app.try_state::<SessionState>() {
         if let Ok(mut map) = state.loopback_proxies.lock() {
@@ -184,10 +668,10 @@ fn stop_loopback_proxy(app: &AppHandle, label: &str) {
     }
 }
 
-/// WebKitGTK restricts `window.RTCPeerConnection` to Secure Contexts (`https://` or `127.0.0.1`/`localhost`).
-/// For plain `http://` LAN hosts on Linux, this local TCP bridge serves the signaling/page over `127.0.0.1`
+/// Browsers and native WebViews (WebKitGTK, WebView2, WKWebView) restrict `RTCPeerConnection`
+/// and `navigator.clipboard` to Secure Contexts (`https://` or `127.0.0.1`/`localhost`).
+/// For plain `http://` LAN hosts, this local TCP bridge serves signaling/page over `127.0.0.1`
 /// while WebRTC media UDP continues directly peer-to-peer over LAN.
-#[cfg(target_os = "linux")]
 async fn start_loopback_proxy(
     app: &AppHandle,
     label: &str,
@@ -394,7 +878,6 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
             }
         }
         WindowEvent::Destroyed => {
-            #[cfg(target_os = "linux")]
             stop_loopback_proxy(app, label);
 
             let mut cleared = false;
@@ -498,7 +981,6 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
         return Ok(());
     }
 
-    #[cfg(target_os = "linux")]
     let target_url = if host.protocol == "http" && !is_loopback_host(&host.host) {
         let local_port = start_loopback_proxy(&app, &label, host.socket_addr_string()).await?;
         let path_suffix = host.path.as_deref().unwrap_or("");
@@ -514,6 +996,10 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
     let window_title = format!("TailRemote - {}", host.name);
     let nav_app = app.clone();
     let nav_label = label.clone();
+    let init_script = VIEWER_INIT_SCRIPT.replace(
+        "__TAILREMOTE_INITIAL_SHOW_CURSOR__",
+        if host.show_cursor { "true" } else { "false" },
+    );
 
     #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(target_url))
@@ -525,7 +1011,7 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
         .decorations(true)
         .browser_accelerator_keys(false)
         .disable_drag_drop_handler()
-        .initialization_script(VIEWER_INIT_SCRIPT)
+        .initialization_script(init_script)
         .on_document_title_changed(|win, title| {
             if let Some(rest) = title.strip_prefix("__TAILREMOTE_ACTION__:") {
                 let action = rest.split(':').next().unwrap_or("");
@@ -555,6 +1041,8 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
             PermissionKind::Autoplay
             | PermissionKind::PointerLock
             | PermissionKind::ClipboardRead
+            | PermissionKind::AutomaticDownloads
+            | PermissionKind::FileSystemAccess
             | PermissionKind::Camera
             | PermissionKind::Microphone
             | PermissionKind::DisplayCapture
@@ -562,6 +1050,33 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
             | PermissionKind::WindowManagement
             | PermissionKind::Notifications => PermissionResponse::Allow,
             _ => PermissionResponse::Default,
+        })
+        .on_download(|webview, event| match event {
+            DownloadEvent::Requested { url: _, destination } => {
+                if let Some(parent) = destination.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                true
+            }
+            DownloadEvent::Finished {
+                url: _,
+                path,
+                success,
+            } => {
+                let file_name = path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if let Ok(name_json) = serde_json::to_string(file_name) {
+                    let js = format!(
+                        "window.__tailremoteNotifyDownload && window.__tailremoteNotifyDownload({name_json}, {success});"
+                    );
+                    let _ = webview.eval(js);
+                }
+                true
+            }
+            _ => true,
         });
 
     // Separate WebView2 profile directory is required on Windows whenever
@@ -583,7 +1098,6 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
     }
 
     let viewer = builder.build().map_err(|e| {
-        #[cfg(target_os = "linux")]
         stop_loopback_proxy(&app, &label);
         format!("Uzak masaüstü penceresi açılamadı: {e}")
     })?;

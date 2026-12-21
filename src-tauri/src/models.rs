@@ -28,6 +28,8 @@ pub struct HostConfig {
     pub mac_address: Option<String>,
     #[serde(default = "default_start_fullscreen")]
     pub start_fullscreen: bool,
+    #[serde(default)]
+    pub show_cursor: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

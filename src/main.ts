@@ -25,6 +25,7 @@ const I18N = {
     checking: "Checking...",
     waiting: "Idle",
     fullscreenBadge: "Fullscreen",
+    cursorBadge: "Cursor",
     connect: "Connect",
     opening: "Opening...",
     checkStatusTitle: "Check status (TCP)",
@@ -51,6 +52,7 @@ const I18N = {
     fieldMac: "MAC Address (Optional)",
     fieldMacPh: "AA:BB:CC:DD:EE:FF (for Wake-on-LAN)",
     fieldFullscreen: "Launch directly in fullscreen",
+    fieldShowCursor: "Show local mouse cursor & movement indicator",
     cancel: "Cancel",
     update: "Update",
     save: "Save",
@@ -86,6 +88,7 @@ const I18N = {
     checking: "Kontrol ediliyor...",
     waiting: "Bekliyor",
     fullscreenBadge: "Tam Ekran",
+    cursorBadge: "İmleç",
     connect: "Bağlan",
     opening: "Açılıyor...",
     checkStatusTitle: "Durum kontrolü (TCP)",
@@ -112,6 +115,7 @@ const I18N = {
     fieldMac: "MAC Adresi (Opsiyonel)",
     fieldMacPh: "AA:BB:CC:DD:EE:FF (Wake-on-LAN için)",
     fieldFullscreen: "Bağlanıldığında doğrudan tam ekran başlat",
+    fieldShowCursor: "Yerel fare imlecini ve hareket göstergesini göster",
     cancel: "İptal",
     update: "Güncelle",
     save: "Kaydet",
@@ -290,6 +294,7 @@ async function handleSaveForm(formData: {
   path: string;
   mac_address: string;
   start_fullscreen: boolean;
+  show_cursor: boolean;
 }): Promise<void> {
   const tr = t();
   const name = formData.name.trim();
@@ -325,6 +330,7 @@ async function handleSaveForm(formData: {
     path: rawPath && rawPath !== "/" ? rawPath : null,
     mac_address: mac ? mac : null,
     start_fullscreen: formData.start_fullscreen,
+    show_cursor: formData.show_cursor,
   };
 
   const nextHosts = editingHostId
@@ -496,6 +502,13 @@ function buildHostCard(host: HostConfig): HTMLElement {
     fsBadge.className = "meta-badge";
     fsBadge.textContent = tr.fullscreenBadge;
     badges.appendChild(fsBadge);
+  }
+
+  if (host.show_cursor) {
+    const cursorBadge = document.createElement("span");
+    cursorBadge.className = "meta-badge";
+    cursorBadge.textContent = tr.cursorBadge;
+    badges.appendChild(cursorBadge);
   }
 
   header.append(pill, badges);
@@ -733,6 +746,15 @@ function buildFormModal(): HTMLElement | null {
   fsText.textContent = tr.fieldFullscreen;
   fsLabel.append(fsCheckbox, fsText);
 
+  const cursorLabel = document.createElement("label");
+  cursorLabel.className = "checkbox-row form-field full";
+  const cursorCheckbox = document.createElement("input");
+  cursorCheckbox.type = "checkbox";
+  cursorCheckbox.checked = existing?.show_cursor ?? false;
+  const cursorText = document.createElement("span");
+  cursorText.textContent = tr.fieldShowCursor;
+  cursorLabel.append(cursorCheckbox, cursorText);
+
   form.append(
     makeField(tr.fieldName, true, nameInput),
     makeField(tr.fieldHost, true, hostInput, tr.fieldHostHint),
@@ -740,7 +762,8 @@ function buildFormModal(): HTMLElement | null {
     makeField(tr.fieldPort, false, portInput),
     makeField(tr.fieldPath, true, pathInput),
     makeField(tr.fieldMac, true, macInput),
-    fsLabel
+    fsLabel,
+    cursorLabel
   );
 
   if (modalError) {
@@ -778,6 +801,7 @@ function buildFormModal(): HTMLElement | null {
       path: pathInput.value,
       mac_address: macInput.value,
       start_fullscreen: fsCheckbox.checked,
+      show_cursor: cursorCheckbox.checked,
     });
   });
 

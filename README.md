@@ -20,13 +20,16 @@ Video and audio streaming run through TailRemote's native WebRTC / HEVC web inte
 - **Native Remote Viewer Window:**
   - Opens a dedicated, address-bar-free window titled `TailRemote - <Host Name>`.
   - **Windows WebView2:** Uses an isolated `viewer-profile` data directory with `--ignore-certificate-errors`, `--autoplay-policy=no-user-gesture-required`, `--enable-features=PlatformHEVCDecoderSupport`, and disabled browser accelerator keys (`F5`, `F12`, `Ctrl+F`, etc.) so keys aren't hijacked during gaming/remote sessions.
-  - **Linux WebKitGTK:** Enables WebRTC (`enable-webrtc`), media streams, hardware acceleration, and self-signed TLS tolerance, and exits fullscreen cleanly with a recovery screen on load errors. For plain `http://` LAN hosts (where WebKitGTK restricts `RTCPeerConnection` to Secure Contexts), the client automatically exposes a local `127.0.0.1` loopback bridge so WebRTC signaling works seamlessly while media flows peer-to-peer over LAN UDP.
-  - **Permissions:** Automatically grants `Autoplay`, `PointerLock`, `ClipboardRead`, `Camera`, `Microphone`, `DisplayCapture`, `MediaKeySystemAccess`, `WindowManagement`, and `Notifications`.
+  - **Linux WebKitGTK:** Enables WebRTC (`enable-webrtc`), media streams, hardware acceleration, and self-signed TLS tolerance, and exits fullscreen cleanly with a recovery screen on load errors.
+  - **Cross-Platform `http://` Loopback Bridge:** For plain `http://` LAN hosts (where WebKitGTK, WebView2, and WKWebView restrict `RTCPeerConnection` and `navigator.clipboard` to Secure Contexts), the client automatically exposes a local `127.0.0.1` loopback bridge so signaling and clipboard APIs work seamlessly while WebRTC media flows peer-to-peer over LAN UDP.
+  - **Clipboard, File Transfer & Downloads:** Supports drag-and-drop file uploads, a HUD **Send File** picker (for fullscreen sessions), a **Clipboard** helper drawer for server/client text sync, and native download handling (`on_download`) saving remote files directly to your Downloads folder with toast feedback.
+  - **Optional Mouse Cursor & Movement Indicator:** Per-host **Show local mouse cursor & movement indicator** setting (plus a live **Cursor: On/Off** HUD toggle) forces local pointer visibility when the remote stream hides the cursor and renders a non-blocking movement/click indicator.
+  - **Permissions:** Automatically grants `Autoplay`, `PointerLock`, `ClipboardRead`, `AutomaticDownloads`, `FileSystemAccess`, `Camera`, `Microphone`, `DisplayCapture`, `MediaKeySystemAccess`, `WindowManagement`, and `Notifications`.
 - **Game-Friendly Controls:**
   - `ESC` and `F11` pass straight through to the remote desktop / game.
   - `Ctrl+Shift+F`: Toggle fullscreen.
   - `Ctrl+Shift+D`: Disconnect and return to the launcher.
-  - Moving the mouse to the **top-right corner** reveals a non-intrusive floating `Fullscreen` / `Disconnect` bar (positioned away from TailRemote's top-center grab handle).
+  - Moving the mouse to the **top-right corner** reveals a non-intrusive floating HUD bar (`Cursor`, `Clipboard`, `Send File`, `Fullscreen`, `Disconnect`, positioned away from TailRemote's top-center grab handle).
 
 ---
 

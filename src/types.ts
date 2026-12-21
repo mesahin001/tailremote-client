@@ -9,6 +9,7 @@ export interface HostConfig {
   path: string | null;
   mac_address: string | null;
   start_fullscreen: boolean;
+  show_cursor: boolean;
 }
 
 export interface HostStatus {
