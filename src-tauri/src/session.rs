@@ -14,6 +14,7 @@ use gtk::prelude::WidgetExt;
 #[cfg(target_os = "linux")]
 use webkit2gtk::{SettingsExt, WebViewExt, WebsiteDataManagerExt};
 
+use crate::clipboard::{self, ClipboardData};
 use crate::models::HostConfig;
 use crate::network::check_tcp_reachable;
 
@@ -24,25 +25,278 @@ const PREFLIGHT_TIMEOUT_MS: u64 = 1800;
 #[cfg(target_os = "windows")]
 const VIEWER_WEBVIEW2_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --ignore-certificate-errors --autoplay-policy=no-user-gesture-required --enable-features=PlatformHEVCDecoderSupport";
 
-/// Injected into every viewer window so `Ctrl+Shift+F`, `Ctrl+Shift+D`, a top-right
-/// hover HUD (cursor visibility toggle, clipboard sync, file upload, fullscreen, disconnect),
-/// and optional client cursor/movement rendering work reliably across all platforms.
+/// Injected into every viewer window so `Ctrl+Shift+F`, `Ctrl+Shift+D`, a sleek top-right
+/// hover pill (share file, cursor visibility, fullscreen, disconnect), and a direct
+/// native OS clipboard buffer bridge (text + PNG image sync via `navigator.clipboard`)
+/// work seamlessly across all platforms without permission prompts or modal drawers.
 const VIEWER_INIT_SCRIPT: &str = r###"
 (() => {
   if (window.__tailremoteInit) return;
   window.__tailremoteInit = true;
 
   let showCursor = __TAILREMOTE_INITIAL_SHOW_CURSOR__;
+  const RPC_SECRET = __TAILREMOTE_RPC_SECRET__;
+  const RPC_CB_NAME = __TAILREMOTE_RPC_CB__;
   const isTr = (navigator.language || '').toLowerCase().startsWith('tr');
 
-  function triggerAction(action) {
-    const prev = document.title;
-    document.title = '__TAILREMOTE_ACTION__:' + action + ':' + Date.now();
-    setTimeout(() => {
-      if (document.title.startsWith('__TAILREMOTE_ACTION__:')) {
-        document.title = prev;
+  const isRpcTitle = (t) =>
+    typeof t === 'string' && (t.startsWith('__TR_RPC__:') || t.startsWith('__TR_CHUNK__:'));
+
+  let realTitle = document.title && !isRpcTitle(document.title) ? document.title : '';
+  const pendingRequests = new Map();
+  const frameQueue = [];
+  let activeFrame = null;
+  let seqCounter = 0;
+
+  function toBase64Utf8(str) {
+    const bytes = new TextEncoder().encode(str);
+    return bytesToBase64(bytes);
+  }
+
+  function bytesToBase64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+
+  function base64ToUint8Array(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function restoreTitleIfRpc() {
+    if (isRpcTitle(document.title)) {
+      document.title = realTitle;
+    }
+  }
+
+  function pumpFrameQueue() {
+    if (activeFrame || frameQueue.length === 0) return;
+    activeFrame = frameQueue.shift();
+    if (!isRpcTitle(document.title)) {
+      realTitle = document.title;
+    }
+    activeFrame.timer = setTimeout(() => {
+      if (!activeFrame) return;
+      activeFrame = null;
+      restoreTitleIfRpc();
+      pumpFrameQueue();
+    }, 150);
+    document.title = activeFrame.title;
+  }
+
+  Object.defineProperty(window, RPC_CB_NAME, {
+    value: (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (typeof msg.ack === 'number' && activeFrame && activeFrame.frameId === msg.ack) {
+        clearTimeout(activeFrame.timer);
+        activeFrame = null;
+        restoreTitleIfRpc();
+        pumpFrameQueue();
       }
-    }, 30);
+      if (typeof msg.id === 'number' && pendingRequests.has(msg.id)) {
+        const entry = pendingRequests.get(msg.id);
+        pendingRequests.delete(msg.id);
+        clearTimeout(entry.timeout);
+        if (msg.error) {
+          entry.reject(new Error(String(msg.error)));
+        } else {
+          entry.resolve(msg.data ?? null);
+        }
+      }
+    },
+    configurable: false,
+    enumerable: false,
+    writable: false,
+  });
+
+  function rpcCall(op, payloadObj, expectResult) {
+    const reqId = ++seqCounter;
+    const rawJson = payloadObj === null || payloadObj === undefined ? '' : JSON.stringify(payloadObj);
+    const b64 = rawJson ? toBase64Utf8(rawJson) : '';
+    const CHUNK_SIZE = 12000;
+
+    if (b64.length <= CHUNK_SIZE) {
+      const frameId = ++seqCounter;
+      frameQueue.push({
+        frameId,
+        title: '__TR_RPC__:' + RPC_SECRET + ':' + frameId + ':' + reqId + ':' + op + ':' + b64,
+        timer: null,
+      });
+    } else {
+      const total = Math.ceil(b64.length / CHUNK_SIZE);
+      for (let i = 0; i < total; i++) {
+        const frameId = ++seqCounter;
+        const chunk = b64.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+        frameQueue.push({
+          frameId,
+          title:
+            '__TR_CHUNK__:' +
+            RPC_SECRET +
+            ':' +
+            frameId +
+            ':' +
+            reqId +
+            ':' +
+            i +
+            '/' +
+            total +
+            ':' +
+            op +
+            ':' +
+            chunk,
+          timer: null,
+        });
+      }
+    }
+
+    let promise = Promise.resolve(null);
+    if (expectResult) {
+      promise = new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          pendingRequests.delete(reqId);
+          reject(new Error('Clipboard RPC timeout'));
+        }, 3000);
+        pendingRequests.set(reqId, { resolve, reject, timeout });
+      });
+    }
+
+    pumpFrameQueue();
+    return promise;
+  }
+
+  function triggerAction(action) {
+    void rpcCall('act', { action }, false);
+  }
+
+  // Upgrade navigator.clipboard so TailRemote's native sync reads/writes directly
+  // against the OS clipboard buffer without browser permission or focus failures.
+  class FallbackClipboardItem {
+    constructor(items) {
+      this._items = items || {};
+      this.types = Object.keys(this._items);
+    }
+    async getType(type) {
+      const v = this._items[type];
+      const resolved = typeof v === 'function' ? await v() : await v;
+      if (resolved instanceof Blob) return resolved;
+      return new Blob([String(resolved ?? '')], { type });
+    }
+  }
+  const ClipboardItemCtor = window.ClipboardItem || FallbackClipboardItem;
+  if (!window.ClipboardItem) {
+    try {
+      window.ClipboardItem = FallbackClipboardItem;
+    } catch {}
+  }
+
+  const nativeClipboard = navigator.clipboard;
+  const origReadText =
+    nativeClipboard && typeof nativeClipboard.readText === 'function'
+      ? nativeClipboard.readText.bind(nativeClipboard)
+      : null;
+  const origRead =
+    nativeClipboard && typeof nativeClipboard.read === 'function'
+      ? nativeClipboard.read.bind(nativeClipboard)
+      : null;
+
+  const bridgedClipboard = {
+    async readText() {
+      try {
+        const res = await rpcCall('cb-read', null, true);
+        if (res && typeof res.text === 'string' && res.text.length > 0) {
+          return res.text;
+        }
+      } catch {}
+      if (origReadText) {
+        try {
+          return await origReadText();
+        } catch {}
+      }
+      return '';
+    },
+    async read() {
+      try {
+        const res = await rpcCall('cb-read', null, true);
+        const record = {};
+        if (res && typeof res.text === 'string' && res.text.length > 0) {
+          record['text/plain'] = new Blob([res.text], { type: 'text/plain' });
+        }
+        if (res && typeof res.png_base64 === 'string' && res.png_base64.length > 0) {
+          const bytes = base64ToUint8Array(res.png_base64);
+          record['image/png'] = new Blob([bytes], { type: 'image/png' });
+        }
+        if (Object.keys(record).length > 0) {
+          return [new ClipboardItemCtor(record)];
+        }
+      } catch {}
+      if (origRead) {
+        try {
+          return await origRead();
+        } catch {}
+      }
+      return [];
+    },
+    async writeText(val) {
+      const text = String(val ?? '');
+      try {
+        await rpcCall('cb-write', { text, png_base64: null }, true);
+      } catch {}
+    },
+    async write(items) {
+      try {
+        const arr = Array.from(items || []);
+        let text = null;
+        let pngBase64 = null;
+        for (const item of arr) {
+          if (!item || !Array.isArray(item.types)) continue;
+          if (item.types.includes('image/png') && !pngBase64) {
+            const blob = await item.getType('image/png');
+            const buf = await blob.arrayBuffer();
+            pngBase64 = bytesToBase64(new Uint8Array(buf));
+          }
+          if (item.types.includes('text/plain') && text === null) {
+            const blob = await item.getType('text/plain');
+            text = await blob.text();
+          }
+        }
+        if (text !== null || pngBase64 !== null) {
+          await rpcCall('cb-write', { text, png_base64: pngBase64 }, true);
+        }
+      } catch {}
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {
+      return false;
+    },
+  };
+
+  let patched = false;
+  if (nativeClipboard) {
+    try {
+      Object.defineProperties(nativeClipboard, {
+        readText: { value: bridgedClipboard.readText, configurable: true },
+        read: { value: bridgedClipboard.read, configurable: true },
+        writeText: { value: bridgedClipboard.writeText, configurable: true },
+        write: { value: bridgedClipboard.write, configurable: true },
+      });
+      patched = true;
+    } catch {}
+  }
+  if (!patched) {
+    try {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: bridgedClipboard,
+        configurable: true,
+      });
+    } catch {}
   }
 
   window.addEventListener('keydown', (e) => {
@@ -92,7 +346,6 @@ const VIEWER_INIT_SCRIPT: &str = r###"
               el &&
               el.nodeType === 1 &&
               el.id !== 'tailremote-hud-host' &&
-              el.id !== 'tailremote-cursor-overlay' &&
               el.style &&
               el.style.getPropertyValue('cursor') === 'none'
             ) {
@@ -113,110 +366,6 @@ const VIEWER_INIT_SCRIPT: &str = r###"
         cursorObserver = null;
       }
     }
-  }
-
-  let cursorOverlayApi = null;
-  function mountCursorOverlay() {
-    if (cursorOverlayApi) return cursorOverlayApi;
-    if (document.getElementById('tailremote-cursor-overlay')) return null;
-
-    const host = document.createElement('div');
-    host.id = 'tailremote-cursor-overlay';
-    host.style.cssText =
-      'position:fixed;inset:0;z-index:2147483646;pointer-events:none;display:none;overflow:hidden;';
-
-    const shadow = host.attachShadow({ mode: 'closed' });
-    const style = document.createElement('style');
-    style.textContent = [
-      '.tr-ptr{position:fixed;top:0;left:0;pointer-events:none;will-change:transform,opacity;transition:opacity 0.2s ease;}',
-      '.tr-ring{width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;border:2px solid rgba(56,189,248,0.92);box-shadow:0 0 0 1px rgba(9,13,22,0.85),0 0 10px rgba(56,189,248,0.45);background:rgba(56,189,248,0.1);}',
-      '.tr-arrow{width:22px;height:22px;margin:0;filter:drop-shadow(0 1px 2px rgba(0,0,0,0.85));}',
-      '.tr-ripple{position:fixed;top:0;left:0;width:24px;height:24px;margin:-12px 0 0 -12px;border-radius:50%;border:2px solid rgba(56,189,248,0.95);pointer-events:none;animation:tr-pop 0.28s ease-out forwards;}',
-      '@keyframes tr-pop{0%{transform:translate3d(var(--rx),var(--ry),0) scale(0.5);opacity:0.95;}100%{transform:translate3d(var(--rx),var(--ry),0) scale(1.6);opacity:0;}}',
-    ].join('');
-
-    const ptr = document.createElement('div');
-    ptr.className = 'tr-ptr';
-    ptr.style.opacity = '0';
-
-    const ring = document.createElement('div');
-    ring.className = 'tr-ring';
-
-    const arrowSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    arrowSvg.setAttribute('viewBox', '0 0 24 24');
-    arrowSvg.setAttribute('class', 'tr-arrow');
-    arrowSvg.style.display = 'none';
-    const arrowPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    arrowPath.setAttribute('d', 'M4 2l14 10.5-6.2 1.3-3.2 6.2z');
-    arrowPath.setAttribute('fill', '#ffffff');
-    arrowPath.setAttribute('stroke', '#090d16');
-    arrowPath.setAttribute('stroke-width', '1.8');
-    arrowPath.setAttribute('stroke-linejoin', 'round');
-    arrowSvg.appendChild(arrowPath);
-
-    ptr.append(ring, arrowSvg);
-    shadow.append(style, ptr);
-    (document.documentElement || document.body).appendChild(host);
-
-    let px = Math.round(window.innerWidth / 2);
-    let py = Math.round(window.innerHeight / 2);
-    let idleTimer = null;
-
-    const renderPointer = (x, y) => {
-      px = Math.max(0, Math.min(window.innerWidth, x));
-      py = Math.max(0, Math.min(window.innerHeight, y));
-      const locked = Boolean(document.pointerLockElement);
-      ring.style.display = locked ? 'none' : 'block';
-      arrowSvg.style.display = locked ? 'block' : 'none';
-      ptr.style.transform = 'translate3d(' + px + 'px,' + py + 'px,0)';
-      ptr.style.opacity = '0.92';
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        if (showCursor) ptr.style.opacity = '0.45';
-      }, 2200);
-    };
-
-    const onMove = (ev) => {
-      if (!showCursor) return;
-      if (document.pointerLockElement) {
-        renderPointer(px + (ev.movementX || 0), py + (ev.movementY || 0));
-      } else if (typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
-        renderPointer(ev.clientX, ev.clientY);
-      }
-    };
-
-    const onDown = (ev) => {
-      if (!showCursor) return;
-      const rx = document.pointerLockElement ? px : (typeof ev.clientX === 'number' ? ev.clientX : px);
-      const ry = document.pointerLockElement ? py : (typeof ev.clientY === 'number' ? ev.clientY : py);
-      renderPointer(rx, ry);
-      const ripple = document.createElement('div');
-      ripple.className = 'tr-ripple';
-      ripple.style.setProperty('--rx', rx + 'px');
-      ripple.style.setProperty('--ry', ry + 'px');
-      shadow.appendChild(ripple);
-      setTimeout(() => ripple.remove(), 300);
-    };
-
-    window.addEventListener('pointermove', onMove, { capture: true, passive: true });
-    window.addEventListener('mousemove', onMove, { capture: true, passive: true });
-    window.addEventListener('pointerdown', onDown, { capture: true, passive: true });
-
-    cursorOverlayApi = {
-      setEnabled(enabled) {
-        host.style.display = enabled ? 'block' : 'none';
-        if (enabled) {
-          renderPointer(px, py);
-        }
-      },
-    };
-    return cursorOverlayApi;
-  }
-
-  function syncCursorMode() {
-    applyCursorStyle(showCursor);
-    const overlay = mountCursorOverlay();
-    if (overlay) overlay.setEnabled(showCursor);
   }
 
   function getRemoteTarget() {
@@ -259,87 +408,6 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     return dt.files.length;
   }
 
-  function dispatchPasteText(text) {
-    const dt = new DataTransfer();
-    dt.setData('text/plain', text);
-    const target = getRemoteTarget();
-    if (target && typeof target.focus === 'function') {
-      try {
-        target.focus({ preventScroll: true });
-      } catch {
-        target.focus();
-      }
-    }
-    let evt;
-    try {
-      evt = new ClipboardEvent('paste', {
-        bubbles: true,
-        cancelable: true,
-        clipboardData: dt,
-      });
-    } catch {
-      evt = new Event('paste', { bubbles: true, cancelable: true });
-    }
-    if (!evt.clipboardData) {
-      try {
-        Object.defineProperty(evt, 'clipboardData', { value: dt });
-      } catch {}
-    }
-    (document.activeElement || target || document).dispatchEvent(evt);
-  }
-
-  async function copyToLocalClipboard(text) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {}
-    }
-    try {
-      const tmp = document.createElement('textarea');
-      tmp.value = text;
-      tmp.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
-      (document.body || document.documentElement).appendChild(tmp);
-      tmp.select();
-      const ok = document.execCommand('copy');
-      tmp.remove();
-      return ok;
-    } catch {
-      return false;
-    }
-  }
-
-  async function fetchRemoteClipboard() {
-    try {
-      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
-      const res = await fetch('/api/clipboard', {
-        method: 'GET',
-        credentials: 'same-origin',
-        signal: ctrl ? ctrl.signal : undefined,
-      });
-      if (timer) clearTimeout(timer);
-      if (res.ok) {
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (ct.includes('application/json')) {
-          const data = await res.json();
-          const val = data && (data.text ?? data.content ?? data.clipboard);
-          if (typeof val === 'string' && val.length > 0) return val;
-        } else {
-          const txt = await res.text();
-          if (txt && txt.length > 0) return txt;
-        }
-      }
-    } catch {}
-    if (navigator.clipboard && navigator.clipboard.readText) {
-      try {
-        const txt = await navigator.clipboard.readText();
-        if (txt && txt.length > 0) return txt;
-      } catch {}
-    }
-    return '';
-  }
-
   function mountHud() {
     if (document.getElementById('tailremote-hud-host')) return;
     const host = document.createElement('div');
@@ -359,7 +427,6 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       'background:rgba(9,13,22,0.92)',
       'border:1px solid rgba(148,163,184,0.28)',
       'border-top:none',
-      'backdrop-filter:blur(8px)',
       'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
       'font-size:12px',
       'color:#f1f5f9',
@@ -383,7 +450,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       return b;
     }
 
-    const cursorBtn = mkBtn('', '#1e293b', isTr ? 'Yerel fare imleci' : 'Local mouse cursor');
+    const cursorBtn = mkBtn('', '#1e293b', isTr ? 'Yerel fare imlecini zorla' : 'Force local mouse cursor');
     const syncCursorBtn = () => {
       cursorBtn.textContent = isTr
         ? showCursor
@@ -403,11 +470,14 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       ev.stopPropagation();
       showCursor = !showCursor;
       syncCursorBtn();
-      syncCursorMode();
+      applyCursorStyle(showCursor);
     });
 
-    const clipBtn = mkBtn(isTr ? 'Pano' : 'Clipboard', '#1e293b', isTr ? 'Kopyala / Yapıştır' : 'Copy / Paste');
-    const fileBtn = mkBtn(isTr ? 'Dosya Gönder' : 'Send File', '#1e293b', isTr ? 'Sunucuya dosya kopyala' : 'Upload files to server');
+    const fileBtn = mkBtn(
+      isTr ? 'Dosya Paylaş' : 'Share File',
+      '#1e293b',
+      isTr ? 'Dosya sürükle-bırak veya seçerek sunucuya aktar' : 'Drag & drop or pick files to send to host'
+    );
     const fsBtn = mkBtn(isTr ? 'Tam Ekran' : 'Fullscreen', '#1e293b', 'Ctrl+Shift+F');
     const dcBtn = mkBtn(isTr ? 'Kapat' : 'Disconnect', '#dc2626', 'Ctrl+Shift+D');
 
@@ -430,7 +500,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       if (fileInput.files && fileInput.files.length > 0) {
         const count = dispatchFilesToRemote(fileInput.files);
         showToast(
-          isTr ? count + ' dosya sunucuya aktarıldı' : 'Dispatched ' + count + ' file(s) to server',
+          isTr ? count + ' dosya sunucuya aktarıldı' : 'Dispatched ' + count + ' file(s) to host',
           false
         );
         fileInput.value = '';
@@ -442,119 +512,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       fileInput.click();
     });
 
-    bar.append(cursorBtn, clipBtn, fileBtn, fsBtn, dcBtn);
-
-    // Clipboard drawer
-    let panelOpen = false;
-    const panel = document.createElement('div');
-    panel.style.cssText = [
-      'display:none',
-      'flex-direction:column',
-      'gap:8px',
-      'width:320px',
-      'padding:10px',
-      'border-radius:10px',
-      'background:rgba(9,13,22,0.95)',
-      'border:1px solid rgba(148,163,184,0.3)',
-      'backdrop-filter:blur(10px)',
-      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
-      'font-size:12px',
-      'color:#f1f5f9',
-      'box-shadow:0 12px 32px rgba(0,0,0,0.55)',
-      'pointer-events:auto',
-    ].join(';');
-
-    const clipArea = document.createElement('textarea');
-    clipArea.rows = 3;
-    clipArea.placeholder = isTr
-      ? 'Metin yapıştırın veya "Sunucudan Al"a basın...'
-      : 'Paste text here or click "Get from Server"...';
-    clipArea.style.cssText = [
-      'width:100%',
-      'box-sizing:border-box',
-      'resize:vertical',
-      'border-radius:6px',
-      'border:1px solid rgba(148,163,184,0.25)',
-      'background:#0c121e',
-      'color:#f1f5f9',
-      'padding:7px 8px',
-      'font-family:inherit',
-      'font-size:12px',
-      'outline:none',
-    ].join(';');
-    for (const evtName of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) {
-      clipArea.addEventListener(evtName, (ev) => ev.stopPropagation());
-    }
-
-    const panelActions = document.createElement('div');
-    panelActions.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;';
-
-    const sendClipBtn = mkBtn(isTr ? 'Sunucuya Gönder' : 'Send to Server', '#0284c7');
-    const getClipBtn = mkBtn(isTr ? 'Sunucudan Al' : 'Get from Server', '#1e293b');
-    const closePanelBtn = mkBtn(isTr ? 'Gizle' : 'Close', '#334155');
-
-    const setPanelOpen = (open) => {
-      panelOpen = open;
-      panel.style.display = open ? 'flex' : 'none';
-      if (open) {
-        showBar();
-        setTimeout(() => clipArea.focus(), 20);
-      } else {
-        scheduleHide();
-      }
-    };
-
-    clipBtn.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      setPanelOpen(!panelOpen);
-    });
-    closePanelBtn.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      setPanelOpen(false);
-    });
-
-    sendClipBtn.addEventListener('click', async (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      let text = clipArea.value;
-      if (!text && navigator.clipboard && navigator.clipboard.readText) {
-        try {
-          text = await navigator.clipboard.readText();
-          if (text) clipArea.value = text;
-        } catch {}
-      }
-      if (!text) {
-        showToast(isTr ? 'Gönderilecek metin yok' : 'No text to send', true);
-        return;
-      }
-      await copyToLocalClipboard(text);
-      setPanelOpen(false);
-      dispatchPasteText(text);
-      showToast(isTr ? 'Uzak panoya gönderildi' : 'Sent to remote clipboard', false);
-    });
-
-    getClipBtn.addEventListener('click', async (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const text = await fetchRemoteClipboard();
-      if (!text) {
-        showToast(isTr ? 'Uzak pano boş veya erişilemedi' : 'Remote clipboard empty or unavailable', true);
-        return;
-      }
-      clipArea.value = text;
-      const copied = await copyToLocalClipboard(text);
-      showToast(
-        copied
-          ? (isTr ? 'Yerel panoya kopyalandı' : 'Copied to local clipboard')
-          : (isTr ? 'Metin alındı (manuel kopyalayın)' : 'Fetched text (copy manually)'),
-        false
-      );
-    });
-
-    panelActions.append(getClipBtn, sendClipBtn, closePanelBtn);
-    panel.append(clipArea, panelActions);
+    bar.append(fileBtn, cursorBtn, fsBtn, dcBtn);
 
     const toastEl = document.createElement('div');
     toastEl.style.cssText = [
@@ -583,7 +541,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     }
     hudToastFn = showToast;
 
-    shadow.append(bar, panel, toastEl, fileInput);
+    shadow.append(bar, toastEl, fileInput);
 
     let hideTimer = null;
     let hoveringBar = false;
@@ -595,10 +553,10 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       bar.style.opacity = '1';
     }
     function scheduleHide() {
-      if (hoveringBar || panelOpen) return;
+      if (hoveringBar) return;
       if (hideTimer) clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
-        if (hoveringBar || panelOpen) return;
+        if (hoveringBar) return;
         bar.style.transform = 'translateY(-110%)';
         bar.style.opacity = '0';
         bar.style.pointerEvents = 'none';
@@ -618,16 +576,9 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       hoveringBar = false;
       scheduleHide();
     });
-    panel.addEventListener('mouseenter', () => {
-      hoveringBar = true;
-    });
-    panel.addEventListener('mouseleave', () => {
-      hoveringBar = false;
-      scheduleHide();
-    });
     window.addEventListener('mousemove', (ev) => {
-      if (document.pointerLockElement || panelOpen) return;
-      if (ev.clientY <= 10 && ev.clientX >= window.innerWidth - 540) {
+      if (document.pointerLockElement) return;
+      if (ev.clientY <= 10 && ev.clientX >= window.innerWidth - 480) {
         showBar();
       } else if (!hoveringBar && bar.style.opacity === '1' && ev.clientY > 56) {
         scheduleHide();
@@ -635,7 +586,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     }, { passive: true });
 
     (document.documentElement || document.body).appendChild(host);
-    syncCursorMode();
+    applyCursorStyle(showCursor);
   }
 
   if (document.readyState === 'loading') {
@@ -647,10 +598,24 @@ const VIEWER_INIT_SCRIPT: &str = r###"
 "###;
 
 #[derive(Default)]
+struct RpcChunkBuffer {
+    op: String,
+    total: usize,
+    parts: Vec<Option<String>>,
+}
+
+struct RpcSession {
+    secret: String,
+    cb_name: String,
+    chunks: HashMap<u64, RpcChunkBuffer>,
+}
+
+#[derive(Default)]
 pub struct SessionState {
     pub active_viewer_label: Mutex<Option<String>>,
     pub last_fullscreen_toggle: Mutex<Option<Instant>>,
     pub loopback_proxies: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
+    rpc_sessions: Mutex<HashMap<String, RpcSession>>,
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -879,6 +844,11 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
         }
         WindowEvent::Destroyed => {
             stop_loopback_proxy(app, label);
+            if let Some(state) = app.try_state::<SessionState>() {
+                if let Ok(mut map) = state.rpc_sessions.lock() {
+                    map.remove(label);
+                }
+            }
 
             let mut cleared = false;
             if let Some(state) = app.try_state::<SessionState>() {
@@ -954,6 +924,234 @@ fn build_error_page_html(failing_uri: &str, err_msg: &str) -> String {
     )
 }
 
+fn send_rpc_reply(
+    win: &WebviewWindow,
+    cb_name: &str,
+    ack: u64,
+    req_id: Option<u64>,
+    data: Option<serde_json::Value>,
+    error: Option<String>,
+) {
+    let mut payload = serde_json::Map::new();
+    payload.insert("ack".to_string(), serde_json::json!(ack));
+    if let Some(id) = req_id {
+        payload.insert("id".to_string(), serde_json::json!(id));
+    }
+    if let Some(d) = data {
+        payload.insert("data".to_string(), d);
+    }
+    if let Some(err) = error {
+        payload.insert("error".to_string(), serde_json::json!(err));
+    }
+
+    if let (Ok(cb_json), Ok(msg_json)) = (
+        serde_json::to_string(cb_name),
+        serde_json::to_string(&serde_json::Value::Object(payload)),
+    ) {
+        let js = format!("window[{cb_json}] && window[{cb_json}]({msg_json});");
+        let _ = win.eval(js);
+    }
+}
+
+fn dispatch_rpc_command(
+    win: WebviewWindow,
+    cb_name: String,
+    frame_id: u64,
+    req_id: u64,
+    op: &str,
+    b64_payload: &str,
+) {
+    let decoded = if b64_payload.is_empty() {
+        Ok(Vec::new())
+    } else {
+        clipboard::base64_decode(b64_payload)
+    };
+
+    match op {
+        "act" => {
+            send_rpc_reply(&win, &cb_name, frame_id, None, None, None);
+            if let Ok(bytes) = decoded {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    match action {
+                        "toggle-fullscreen" => {
+                            toggle_viewer_fullscreen(win.app_handle(), Some(win.label()));
+                        }
+                        "disconnect" => {
+                            disconnect_viewer(win.app_handle(), Some(win.label()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "cb-read" => {
+            let app = win.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                match clipboard::read_clipboard(&app).await {
+                    Ok(data) => {
+                        let json_data = serde_json::to_value(data).ok();
+                        send_rpc_reply(&win, &cb_name, frame_id, Some(req_id), json_data, None);
+                    }
+                    Err(err) => {
+                        send_rpc_reply(&win, &cb_name, frame_id, Some(req_id), None, Some(err));
+                    }
+                }
+            });
+        }
+        "cb-write" => {
+            let bytes = match decoded {
+                Ok(b) => b,
+                Err(err) => {
+                    send_rpc_reply(&win, &cb_name, frame_id, Some(req_id), None, Some(err));
+                    return;
+                }
+            };
+            let payload: ClipboardData = match serde_json::from_slice(&bytes) {
+                Ok(p) => p,
+                Err(err) => {
+                    send_rpc_reply(
+                        &win,
+                        &cb_name,
+                        frame_id,
+                        Some(req_id),
+                        None,
+                        Some(format!("Geçersiz pano yükü: {err}")),
+                    );
+                    return;
+                }
+            };
+            let app = win.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                match clipboard::write_clipboard(&app, payload.text, payload.png_base64).await {
+                    Ok(()) => {
+                        send_rpc_reply(
+                            &win,
+                            &cb_name,
+                            frame_id,
+                            Some(req_id),
+                            Some(serde_json::json!(true)),
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        send_rpc_reply(&win, &cb_name, frame_id, Some(req_id), None, Some(err));
+                    }
+                }
+            });
+        }
+        _ => {
+            send_rpc_reply(&win, &cb_name, frame_id, None, None, None);
+        }
+    }
+}
+
+fn handle_viewer_title_rpc(win: WebviewWindow, title: &str) {
+    let app = win.app_handle();
+    let label = win.label().to_string();
+
+    if let Some(rest) = title.strip_prefix("__TR_RPC__:") {
+        let mut parts = rest.splitn(5, ':');
+        let (Some(secret), Some(frame_s), Some(req_s), Some(op), Some(b64)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return;
+        };
+        let (Ok(frame_id), Ok(req_id)) = (frame_s.parse::<u64>(), req_s.parse::<u64>()) else {
+            return;
+        };
+
+        let cb_name = {
+            let Some(state) = app.try_state::<SessionState>() else {
+                return;
+            };
+            let Ok(guard) = state.rpc_sessions.lock() else {
+                return;
+            };
+            let Some(session) = guard.get(&label) else {
+                return;
+            };
+            if session.secret != secret {
+                return;
+            }
+            session.cb_name.clone()
+        };
+
+        dispatch_rpc_command(win, cb_name, frame_id, req_id, op, b64);
+        return;
+    }
+
+    if let Some(rest) = title.strip_prefix("__TR_CHUNK__:") {
+        let mut parts = rest.splitn(6, ':');
+        let (Some(secret), Some(frame_s), Some(req_s), Some(idx_total), Some(op), Some(chunk)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return;
+        };
+        let (Ok(frame_id), Ok(req_id)) = (frame_s.parse::<u64>(), req_s.parse::<u64>()) else {
+            return;
+        };
+        let mut it = idx_total.splitn(2, '/');
+        let (Some(idx_s), Some(total_s)) = (it.next(), it.next()) else {
+            return;
+        };
+        let (Ok(idx), Ok(total)) = (idx_s.parse::<usize>(), total_s.parse::<usize>()) else {
+            return;
+        };
+        if total == 0 || total > 1024 || idx >= total {
+            return;
+        }
+
+        let completed: Option<(String, String, String)> = {
+            let Some(state) = app.try_state::<SessionState>() else {
+                return;
+            };
+            let Ok(mut guard) = state.rpc_sessions.lock() else {
+                return;
+            };
+            let Some(session) = guard.get_mut(&label) else {
+                return;
+            };
+            if session.secret != secret {
+                return;
+            }
+            let cb_name = session.cb_name.clone();
+            let buf = session.chunks.entry(req_id).or_insert_with(|| RpcChunkBuffer {
+                op: op.to_string(),
+                total,
+                parts: vec![None; total],
+            });
+            if buf.total != total || idx >= buf.parts.len() {
+                session.chunks.remove(&req_id);
+                return;
+            }
+            buf.parts[idx] = Some(chunk.to_string());
+
+            if buf.parts.iter().all(|p| p.is_some()) {
+                let done = session.chunks.remove(&req_id).unwrap();
+                let full_b64: String = done.parts.into_iter().flatten().collect();
+                Some((cb_name, done.op, full_b64))
+            } else {
+                send_rpc_reply(&win, &cb_name, frame_id, None, None, None);
+                None
+            }
+        };
+
+        if let Some((cb_name, done_op, full_b64)) = completed {
+            dispatch_rpc_command(win, cb_name, frame_id, req_id, &done_op, &full_b64);
+        }
+    }
+}
+
 /// Opens a native remote desktop WebView window for the selected TailRemote host.
 #[tauri::command]
 pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(), String> {
@@ -996,10 +1194,31 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
     let window_title = format!("TailRemote - {}", host.name);
     let nav_app = app.clone();
     let nav_label = label.clone();
-    let init_script = VIEWER_INIT_SCRIPT.replace(
-        "__TAILREMOTE_INITIAL_SHOW_CURSOR__",
-        if host.show_cursor { "true" } else { "false" },
-    );
+
+    let rpc_secret = uuid::Uuid::new_v4().simple().to_string();
+    let rpc_cb_name = format!("__trRpcCb_{}", &rpc_secret[..12]);
+    if let Some(state) = app.try_state::<SessionState>() {
+        if let Ok(mut map) = state.rpc_sessions.lock() {
+            map.insert(
+                label.clone(),
+                RpcSession {
+                    secret: rpc_secret.clone(),
+                    cb_name: rpc_cb_name.clone(),
+                    chunks: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    let secret_json = serde_json::to_string(&rpc_secret).unwrap_or_else(|_| "\"\"".to_string());
+    let cb_json = serde_json::to_string(&rpc_cb_name).unwrap_or_else(|_| "\"\"".to_string());
+    let init_script = VIEWER_INIT_SCRIPT
+        .replace(
+            "__TAILREMOTE_INITIAL_SHOW_CURSOR__",
+            if host.show_cursor { "true" } else { "false" },
+        )
+        .replace("__TAILREMOTE_RPC_SECRET__", &secret_json)
+        .replace("__TAILREMOTE_RPC_CB__", &cb_json);
 
     #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(target_url))
@@ -1011,20 +1230,10 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
         .decorations(true)
         .browser_accelerator_keys(false)
         .disable_drag_drop_handler()
+        .enable_clipboard_access()
         .initialization_script(init_script)
         .on_document_title_changed(|win, title| {
-            if let Some(rest) = title.strip_prefix("__TAILREMOTE_ACTION__:") {
-                let action = rest.split(':').next().unwrap_or("");
-                match action {
-                    "toggle-fullscreen" => {
-                        toggle_viewer_fullscreen(win.app_handle(), Some(win.label()));
-                    }
-                    "disconnect" => {
-                        disconnect_viewer(win.app_handle(), Some(win.label()));
-                    }
-                    _ => {}
-                }
-            }
+            handle_viewer_title_rpc(win, &title);
         })
         .on_navigation(move |url| {
             if url.host_str() == Some(ACTION_HOST) {
@@ -1099,6 +1308,11 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
 
     let viewer = builder.build().map_err(|e| {
         stop_loopback_proxy(&app, &label);
+        if let Some(state) = app.try_state::<SessionState>() {
+            if let Ok(mut map) = state.rpc_sessions.lock() {
+                map.remove(&label);
+            }
+        }
         format!("Uzak masaüstü penceresi açılamadı: {e}")
     })?;
 
