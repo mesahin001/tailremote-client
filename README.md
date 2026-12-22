@@ -95,8 +95,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client.exe`
-- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.2.0_x64-setup.exe`
-- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.2.0_x64_en-US.msi`
+- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.2.1_x64-setup.exe`
+- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.2.1_x64_en-US.msi`
 
 ### macOS (`.dmg` & `.app`)
 ```bash
@@ -105,7 +105,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run tauri build -- --target universal-apple-darwin
 ```
 Outputs:
-- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.2.0_universal.dmg`
+- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.2.1_universal.dmg`
 
 ### Linux (`.AppImage` & `.deb`)
 ```bash
@@ -114,8 +114,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client`
-- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.2.0_amd64.AppImage`
-- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.2.0_amd64.deb`
+- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.2.1_amd64.AppImage`
+- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.2.1_amd64.deb`
 
 ---
 
@@ -123,7 +123,7 @@ Outputs:
 
 The included [build.yml](.github/workflows/build.yml) workflow runs on pushes to `main` / `master`, manual `workflow_dispatch`, and `v*` tags to build all targets in parallel:
 - **Windows (`windows-latest`):** `tailremote-client.exe`, NSIS `*-setup.exe`, `.msi`
-- **macOS (`macos-latest`):** Universal `.dmg` (Apple Silicon + Intel)
+- **macOS (`macos-14`):** Universal `.dmg` (Apple Silicon + Intel)
 - **Linux (`ubuntu-22.04`):** `tailremote-desktop-linux-deb` (`.deb`, ~1.6 MB) and `tailremote-desktop-linux-appimage` (`.AppImage`, ~79 MB because it bundles WebKitGTK/GTK for universal distro portability)
 
 Build outputs are downloadable from the GitHub **Actions → Artifacts** tab (for signed-in GitHub users), and pushing a `v*` tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`) automatically publishes a **public GitHub Release** with Windows, macOS, and Linux installers plus `SHA256SUMS.txt` attached for everyone.
