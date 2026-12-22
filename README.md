@@ -126,7 +126,29 @@ The included [build.yml](.github/workflows/build.yml) workflow runs on pushes to
 - **macOS (`macos-latest`):** Universal `.dmg` (Apple Silicon + Intel)
 - **Linux (`ubuntu-22.04`):** `tailremote-desktop-linux-deb` (`.deb`, ~1.6 MB) and `tailremote-desktop-linux-appimage` (`.AppImage`, ~79 MB because it bundles WebKitGTK/GTK for universal distro portability)
 
-Build outputs are downloadable from the GitHub **Actions → Artifacts** tab (for signed-in GitHub users), and pushing a `v*` tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`) automatically publishes a **public GitHub Release** with Windows, macOS, and Linux installers attached for everyone.
+Build outputs are downloadable from the GitHub **Actions → Artifacts** tab (for signed-in GitHub users), and pushing a `v*` tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`) automatically publishes a **public GitHub Release** with Windows, macOS, and Linux installers plus `SHA256SUMS.txt` attached for everyone.
+
+### Optional Code Signing & Notarization Secrets
+To eliminate OS Gatekeeper / SmartScreen warnings for all end users, configure these repository secrets in GitHub:
+- **macOS (Apple Developer ID + Notarization):** `APPLE_CERTIFICATE` (base64 `.p12`), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` (app-specific password), and `APPLE_TEAM_ID`.
+- **Windows (Authenticode PFX):** `WINDOWS_CERT_PFX` (base64 `.pfx`) and `WINDOWS_CERT_PASSWORD`.
+
+---
+
+## Installing Unsigned Builds (macOS Gatekeeper & Windows SmartScreen)
+
+### macOS
+If a release was built without an Apple Developer ID certificate, macOS Gatekeeper blocks downloaded apps by default:
+1. Drag `TailRemote Desktop Client.app` into **Applications**.
+2. Try opening it once and click **Done** when blocked.
+3. Open **System Settings → Privacy & Security → Security** and click **Open Anyway** — or remove the quarantine attribute in Terminal:
+   ```bash
+   xattr -cr "/Applications/TailRemote Desktop Client.app"
+   ```
+
+### Windows
+If a release was built without a code signing certificate, Windows SmartScreen may show *"Windows protected your PC"*:
+- Click **More info → Run anyway** (you can verify the installer hash against `SHA256SUMS.txt` from the Release page).
 
 ---
 

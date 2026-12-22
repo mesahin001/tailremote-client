@@ -299,6 +299,19 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     } catch {}
   }
 
+  if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+    const origPermQuery = navigator.permissions.query.bind(navigator.permissions);
+    try {
+      navigator.permissions.query = (desc) => {
+        const name = desc && typeof desc.name === 'string' ? desc.name : '';
+        if (name === 'clipboard-read' || name === 'clipboard-write') {
+          return Promise.resolve({ state: 'granted', onchange: null });
+        }
+        return origPermQuery(desc);
+      };
+    } catch {}
+  }
+
   window.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
       const k = (e.key || '').toLowerCase();
@@ -652,7 +665,11 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     };
     target.dispatchEvent(makeDragEvt('dragenter'));
     target.dispatchEvent(makeDragEvt('dragover'));
-    target.dispatchEvent(makeDragEvt('drop'));
+    setTimeout(() => {
+      const dropTarget = document.elementFromPoint(cx, cy) || target;
+      dropTarget.dispatchEvent(makeDragEvt('dragover'));
+      dropTarget.dispatchEvent(makeDragEvt('drop'));
+    }, 40);
     return dt.files.length;
   }
 
@@ -885,10 +902,194 @@ fn stop_loopback_proxy(app: &AppHandle, label: &str) {
     }
 }
 
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|idx| idx + 4)
+}
+
+/// Rewrites `Host`, `Origin`, and `Referer` headers from `127.0.0.1:<local_port>`
+/// to `<remote_target>` so TailRemote's same-origin / CSRF / host checks accept
+/// requests arriving via the local Secure-Context proxy.
+fn rewrite_proxy_request_headers(
+    header_bytes: &[u8],
+    local_port: u16,
+    remote_target: &str,
+) -> (Vec<u8>, Option<usize>, bool) {
+    let raw = String::from_utf8_lossy(header_bytes);
+    let mut lines = raw.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let local_authority = format!("127.0.0.1:{local_port}");
+    let localhost_authority = format!("localhost:{local_port}");
+    let local_origin = format!("http://{local_authority}");
+    let localhost_origin = format!("http://{localhost_authority}");
+    let remote_origin = format!("http://{remote_target}");
+
+    let mut out = String::with_capacity(header_bytes.len() + 64);
+    out.push_str(request_line);
+    out.push_str("\r\n");
+
+    let mut content_length: Option<usize> = None;
+    let mut passthrough_stream = false;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            let lower = name.trim().to_ascii_lowercase();
+            let val_trimmed = val.trim();
+            match lower.as_str() {
+                "host" => {
+                    out.push_str("Host: ");
+                    out.push_str(remote_target);
+                    out.push_str("\r\n");
+                }
+                "origin" => {
+                    out.push_str("Origin: ");
+                    if val_trimmed.eq_ignore_ascii_case(&local_origin)
+                        || val_trimmed.eq_ignore_ascii_case(&localhost_origin)
+                    {
+                        out.push_str(&remote_origin);
+                    } else {
+                        out.push_str(val_trimmed);
+                    }
+                    out.push_str("\r\n");
+                }
+                "referer" => {
+                    out.push_str("Referer: ");
+                    if let Some(rest) = val_trimmed.strip_prefix(&local_origin) {
+                        out.push_str(&remote_origin);
+                        out.push_str(rest);
+                    } else if let Some(rest) = val_trimmed.strip_prefix(&localhost_origin) {
+                        out.push_str(&remote_origin);
+                        out.push_str(rest);
+                    } else {
+                        out.push_str(val_trimmed);
+                    }
+                    out.push_str("\r\n");
+                }
+                "content-length" => {
+                    if let Ok(len) = val_trimmed.parse::<usize>() {
+                        content_length = Some(len);
+                    }
+                    out.push_str(line);
+                    out.push_str("\r\n");
+                }
+                "upgrade" => {
+                    passthrough_stream = true;
+                    out.push_str(line);
+                    out.push_str("\r\n");
+                }
+                "transfer-encoding" => {
+                    if val_trimmed.to_ascii_lowercase().contains("chunked") {
+                        passthrough_stream = true;
+                    }
+                    out.push_str(line);
+                    out.push_str("\r\n");
+                }
+                _ => {
+                    out.push_str(line);
+                    out.push_str("\r\n");
+                }
+            }
+        } else {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("\r\n");
+
+    (out.into_bytes(), content_length, passthrough_stream)
+}
+
+async fn forward_proxy_connection(
+    inbound: tokio::net::TcpStream,
+    outbound: tokio::net::TcpStream,
+    local_port: u16,
+    remote_target: String,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut in_r, mut in_w) = inbound.into_split();
+    let (mut out_r, mut out_w) = outbound.into_split();
+
+    let resp_task = tauri::async_runtime::spawn(async move {
+        let _ = tokio::io::copy(&mut out_r, &mut in_w).await;
+    });
+
+    let mut pending = Vec::<u8>::with_capacity(8192);
+    let mut tmp = [0u8; 8192];
+
+    loop {
+        let header_end = loop {
+            if let Some(end) = find_header_end(&pending) {
+                break Some(end);
+            }
+            if pending.len() > 32 * 1024 {
+                break None;
+            }
+            match in_r.read(&mut tmp).await {
+                Ok(0) | Err(_) => break None,
+                Ok(n) => pending.extend_from_slice(&tmp[..n]),
+            }
+        };
+
+        let Some(end) = header_end else {
+            if !pending.is_empty() {
+                let _ = out_w.write_all(&pending).await;
+            }
+            let _ = tokio::io::copy(&mut in_r, &mut out_w).await;
+            break;
+        };
+
+        let header_bytes = &pending[..end];
+        let (rewritten, content_length, passthrough) =
+            rewrite_proxy_request_headers(header_bytes, local_port, &remote_target);
+
+        if out_w.write_all(&rewritten).await.is_err() {
+            break;
+        }
+
+        let mut leftover = pending.split_off(end);
+        pending.clear();
+
+        if passthrough {
+            if !leftover.is_empty() && out_w.write_all(&leftover).await.is_err() {
+                break;
+            }
+            let _ = tokio::io::copy(&mut in_r, &mut out_w).await;
+            break;
+        }
+
+        let body_len = content_length.unwrap_or(0);
+        if body_len > 0 {
+            if leftover.len() >= body_len {
+                if out_w.write_all(&leftover[..body_len]).await.is_err() {
+                    break;
+                }
+                pending = leftover.split_off(body_len);
+            } else {
+                if !leftover.is_empty() && out_w.write_all(&leftover).await.is_err() {
+                    break;
+                }
+                let remaining = (body_len - leftover.len()) as u64;
+                let mut take = (&mut in_r).take(remaining);
+                if tokio::io::copy(&mut take, &mut out_w).await.is_err() {
+                    break;
+                }
+            }
+        } else {
+            pending = leftover;
+        }
+    }
+
+    let _ = out_w.shutdown().await;
+    let _ = resp_task.await;
+}
+
 /// Browsers and native WebViews (WebKitGTK, WebView2, WKWebView) restrict `RTCPeerConnection`
 /// and `navigator.clipboard` to Secure Contexts (`https://` or `127.0.0.1`/`localhost`).
-/// For plain `http://` LAN hosts, this local TCP bridge serves signaling/page over `127.0.0.1`
-/// while WebRTC media UDP continues directly peer-to-peer over LAN.
+/// For plain `http://` LAN hosts, this local proxy serves signaling/page over `127.0.0.1`
+/// and rewrites `Host`/`Origin`/`Referer` to the remote host while WebRTC media UDP flows P2P.
 async fn start_loopback_proxy(
     app: &AppHandle,
     label: &str,
@@ -905,11 +1106,11 @@ async fn start_loopback_proxy(
         .port();
 
     let handle = tauri::async_runtime::spawn(async move {
-        while let Ok((mut inbound, _)) = listener.accept().await {
+        while let Ok((inbound, _)) = listener.accept().await {
             let target = remote_target.clone();
             tauri::async_runtime::spawn(async move {
-                if let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await {
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                if let Ok(outbound) = tokio::net::TcpStream::connect(&target).await {
+                    forward_proxy_connection(inbound, outbound, local_port, target).await;
                 }
             });
         }
@@ -1635,4 +1836,28 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
     let _ = viewer.set_focus();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewrite_proxy_request_headers;
+
+    #[test]
+    fn rewrites_loopback_host_origin_and_referer() {
+        let req = b"POST /api/transfer HTTP/1.1\r\nHost: 127.0.0.1:54321\r\nOrigin: http://127.0.0.1:54321\r\nReferer: http://127.0.0.1:54321/display/DISPLAY1\r\nContent-Length: 128\r\n\r\n";
+        let (out, len, passthrough) = rewrite_proxy_request_headers(req, 54321, "192.168.1.50:7444");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Host: 192.168.1.50:7444\r\n"));
+        assert!(text.contains("Origin: http://192.168.1.50:7444\r\n"));
+        assert!(text.contains("Referer: http://192.168.1.50:7444/display/DISPLAY1\r\n"));
+        assert_eq!(len, Some(128));
+        assert!(!passthrough);
+    }
+
+    #[test]
+    fn marks_websocket_upgrade_for_passthrough() {
+        let req = b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:54321\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        let (_, _, passthrough) = rewrite_proxy_request_headers(req, 54321, "192.168.1.50:7444");
+        assert!(passthrough);
+    }
 }
