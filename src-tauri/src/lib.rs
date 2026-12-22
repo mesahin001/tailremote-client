@@ -1,8 +1,10 @@
 mod clipboard;
+mod discovery;
 mod models;
 mod network;
 mod session;
 mod storage;
+mod updater;
 
 use session::SessionState;
 
@@ -27,6 +29,9 @@ pub fn run() {
             storage::save_hosts,
             network::check_host_online,
             network::send_wol,
+            discovery::discover_hosts,
+            updater::check_for_update,
+            updater::install_update,
             session::open_remote_session,
         ])
         .run(tauri::generate_context!())

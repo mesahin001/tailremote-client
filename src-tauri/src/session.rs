@@ -328,6 +328,20 @@ const VIEWER_INIT_SCRIPT: &str = r###"
   let cursorObserver = null;
   let cursorOverlayApi = null;
   let hudHovered = false;
+  let hudHostEl = null;
+
+  function getOverlayMountRoot() {
+    const fsEl = document.fullscreenElement;
+    if (fsEl && fsEl.tagName !== 'VIDEO' && fsEl.tagName !== 'CANVAS') {
+      return fsEl;
+    }
+    return document.documentElement || document.body;
+  }
+
+  function isMediaElementFullscreen() {
+    const fsEl = document.fullscreenElement;
+    return Boolean(fsEl && (fsEl.tagName === 'VIDEO' || fsEl.tagName === 'CANVAS'));
+  }
 
   function setCursorOverlayHoveringHud(hovered) {
     hudHovered = hovered;
@@ -400,16 +414,21 @@ const VIEWER_INIT_SCRIPT: &str = r###"
 
     ptr.appendChild(arrowSvg);
     shadow.append(style, ptr);
-    (document.documentElement || document.body).appendChild(host);
+    getOverlayMountRoot().appendChild(host);
 
     let px = Math.round(window.innerWidth / 2);
     let py = Math.round(window.innerHeight / 2);
     let insideWindow = true;
     let lastDrawnX = NaN;
     let lastDrawnY = NaN;
+    let lastLockDeltaTs = 0;
 
     const syncVisibility = () => {
-      const visible = showCursor && !hudHovered && (insideWindow || Boolean(document.pointerLockElement));
+      const visible =
+        showCursor &&
+        !hudHovered &&
+        !isMediaElementFullscreen() &&
+        (insideWindow || Boolean(document.pointerLockElement));
       host.style.display = visible ? 'block' : 'none';
       if (visible && (px !== lastDrawnX || py !== lastDrawnY)) {
         lastDrawnX = px;
@@ -425,7 +444,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       py = Math.max(0, Math.min(h, y));
       insideWindow = true;
       if (!showCursor) return;
-      if (host.style.display !== 'block' && !hudHovered) {
+      if (host.style.display !== 'block' && !hudHovered && !isMediaElementFullscreen()) {
         host.style.display = 'block';
       }
       if (px !== lastDrawnX || py !== lastDrawnY) {
@@ -438,15 +457,26 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     const onPointerMove = (ev) => {
       if (!showCursor) return;
       if (document.pointerLockElement) {
-        updatePos(px + (ev.movementX || 0), py + (ev.movementY || 0));
+        const dx = ev.movementX || 0;
+        const dy = ev.movementY || 0;
+        if (dx !== 0 || dy !== 0) {
+          lastLockDeltaTs = performance.now();
+          updatePos(px + dx, py + dy);
+        }
       } else if (typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
         updatePos(ev.clientX, ev.clientY);
       }
     };
 
     const onMouseMoveFallback = (ev) => {
-      if (!showCursor || document.pointerLockElement) return;
-      if (typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+      if (!showCursor) return;
+      if (document.pointerLockElement) {
+        const dx = ev.movementX || 0;
+        const dy = ev.movementY || 0;
+        if ((dx !== 0 || dy !== 0) && performance.now() - lastLockDeltaTs > 12) {
+          updatePos(px + dx, py + dy);
+        }
+      } else if (typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
         updatePos(ev.clientX, ev.clientY);
       }
     };
@@ -464,6 +494,18 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       { capture: true, passive: true }
     );
     document.addEventListener('pointerlockchange', syncVisibility);
+    document.addEventListener('fullscreenchange', () => {
+      const root = getOverlayMountRoot();
+      if (root && hudHostEl && hudHostEl.parentNode !== root) {
+        root.appendChild(hudHostEl);
+      }
+      if (cursorOverlayApi) {
+        cursorOverlayApi.ensureMounted();
+      }
+      if (showCursor) {
+        applyCursorStyle(true);
+      }
+    });
     document.addEventListener('mouseleave', () => {
       if (!document.pointerLockElement) {
         insideWindow = false;
@@ -489,7 +531,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       host,
       syncVisibility,
       ensureMounted() {
-        const root = document.documentElement || document.body;
+        const root = getOverlayMountRoot();
         if (root && host.parentNode !== root) {
           root.appendChild(host);
         }
@@ -504,16 +546,24 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     let styleEl = document.getElementById(styleId);
     const parent = document.head || document.documentElement;
     if (enabled) {
+      const cssText = isMediaElementFullscreen()
+        ? 'video:fullscreen, canvas:fullscreen { cursor: default !important; }'
+        : 'html:root, html:root body, html:root body *:not(#tailremote-hud-host):not(#tailremote-cursor-overlay), ' +
+          'html:root :fullscreen, html:root :fullscreen *:not(#tailremote-hud-host):not(#tailremote-cursor-overlay) ' +
+          '{ cursor: none !important; }';
+
       if (!styleEl) {
         styleEl = document.createElement('style');
         styleEl.id = styleId;
-        styleEl.textContent =
-          'html:root, html:root body, html:root body *:not(#tailremote-hud-host):not(#tailremote-cursor-overlay), ' +
-          'html:root :fullscreen, html:root :fullscreen *:not(#tailremote-hud-host):not(#tailremote-cursor-overlay) ' +
-          '{ cursor: none !important; }';
+        styleEl.textContent = cssText;
         if (parent) parent.appendChild(styleEl);
-      } else if (parent && parent.lastElementChild !== styleEl) {
-        parent.appendChild(styleEl);
+      } else {
+        if (styleEl.textContent !== cssText) {
+          styleEl.textContent = cssText;
+        }
+        if (parent && parent.lastElementChild !== styleEl) {
+          parent.appendChild(styleEl);
+        }
       }
 
       for (const el of document.querySelectorAll('video, canvas, [data-stage], [tabindex]')) {
@@ -786,7 +836,8 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       }
     }, { passive: true });
 
-    (document.documentElement || document.body).appendChild(host);
+    hudHostEl = host;
+    getOverlayMountRoot().appendChild(host);
     applyCursorStyle(showCursor);
   }
 

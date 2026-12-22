@@ -70,7 +70,7 @@ impl HostConfig {
             return Err("Host / IP adresi boş olamaz.".to_string());
         }
 
-        // If the user pasted a full URL (e.g. http://192.168.178.86:7444/display/DISPLAY1)
+        // If the user pasted a full URL (e.g. http://192.168.1.50:7444/display/DISPLAY1)
         // or host:port/path into the host field, extract its components cleanly.
         let maybe_url = if raw_host.contains("://") {
             Some(raw_host.clone())

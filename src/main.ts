@@ -1,6 +1,15 @@
 import "./styles.css";
-import { checkHostOnline, loadHosts, openRemoteSession, saveHosts, sendWol } from "./api";
-import type { HostConfig, HostRuntimeState, Protocol } from "./types";
+import {
+  checkForUpdate,
+  checkHostOnline,
+  discoverHosts,
+  installUpdate,
+  loadHosts,
+  openRemoteSession,
+  saveHosts,
+  sendWol,
+} from "./api";
+import type { DiscoveredHost, HostConfig, HostRuntimeState, Protocol, UpdateInfo } from "./types";
 
 type Lang = "en" | "tr";
 
@@ -40,11 +49,11 @@ const I18N = {
     modalEdit: "Edit Host",
     modalAdd: "Add New Host",
     fieldName: "Display Name",
-    fieldNamePh: "e.g. Gaming PC Windows",
+    fieldNamePh: "e.g. Home Windows PC",
     fieldHost: "Host / IP or Full URL",
-    fieldHostPh: "192.168.178.86 or http://192.168.178.86:7444/display/DISPLAY1",
+    fieldHostPh: "192.168.1.50 or http://192.168.1.50:7444/display/DISPLAY1",
     fieldHostHint:
-      "Tip: You can paste a full TailRemote link (e.g. http://192.168.178.86:7444/t/TOKEN or /display/DISPLAY1) and fields will auto-fill.",
+      "Tip: You can paste a full TailRemote link (e.g. http://192.168.1.50:7444/t/TOKEN or /display/DISPLAY1) and fields will auto-fill.",
     fieldProtocol: "Protocol",
     fieldPort: "Port",
     fieldPath: "Path / Token (Optional)",
@@ -73,6 +82,29 @@ const I18N = {
       `Are you sure you want to delete "${name}" (${ep})?`,
     deleteCancel: "Keep",
     deleteConfirm: "Delete",
+    discoveredTitle: "Active Hosts on Network",
+    discoveredSubtitle: "Auto-discovered via mDNS (_tailremote._tcp), LAN & Tailscale",
+    discoveredScanning: "Scanning network...",
+    discoveredEmpty: "No active TailRemote hosts found on your LAN or Tailscale yet.",
+    discoverAction: "Scan Network",
+    discoveredSave: "Save Host",
+    discoveredSaved: "Saved",
+    discoveredSourceMdns: "LAN · mDNS",
+    discoveredSourceLan: "LAN",
+    discoveredSourceTailscale: "Tailscale",
+    toastSavedFromDiscovery: (name: string) => `${name} added to saved hosts.`,
+    errDiscover: (e: string) => `Network discovery failed: ${e}`,
+    checkUpdates: "Check Updates",
+    checkingUpdates: "Checking...",
+    updateAvailableTitle: (cur: string, next: string) => `Update available: v${cur} → v${next}`,
+    updateReadyMeta: (name: string, mb: string) => `Package: ${name}${mb ? ` (${mb})` : ""}`,
+    updateManualMeta: "Download the latest release from GitHub Releases.",
+    updateNow: "Update Now",
+    updatingNow: "Updating...",
+    openReleasePage: "Release Page",
+    toastUpToDate: (cur: string) => `You are on the latest version (v${cur}).`,
+    errUpdateCheck: (e: string) => `Update check failed: ${e}`,
+    errUpdateInstall: (e: string) => `Update failed: ${e}`,
   },
   tr: {
     subtitle: "WebRTC / HEVC donanım hızlandırmalı native uzak masaüstü başlatıcısı",
@@ -103,11 +135,11 @@ const I18N = {
     modalEdit: "Cihazı Düzenle",
     modalAdd: "Yeni Cihaz Ekle",
     fieldName: "Cihaz Adı",
-    fieldNamePh: "ör. Metin2 Windows",
+    fieldNamePh: "ör. Ev Windows PC",
     fieldHost: "Host / IP veya Tam URL",
-    fieldHostPh: "192.168.178.86 veya http://192.168.178.86:7444/display/DISPLAY1",
+    fieldHostPh: "192.168.1.50 veya http://192.168.1.50:7444/display/DISPLAY1",
     fieldHostHint:
-      "İpucu: Token veya ekran içeren tam TailRemote bağlantısını (ör. http://192.168.178.86:7444/t/TOKEN) doğrudan yapıştırabilirsiniz.",
+      "İpucu: Token veya ekran içeren tam TailRemote bağlantısını (ör. http://192.168.1.50:7444/t/TOKEN) doğrudan yapıştırabilirsiniz.",
     fieldProtocol: "Protokol",
     fieldPort: "Port",
     fieldPath: "Yol / Token (Opsiyonel)",
@@ -136,6 +168,29 @@ const I18N = {
       `"${name}" (${ep}) kaydını silmek istediğinize emin misiniz?`,
     deleteCancel: "Vazgeç",
     deleteConfirm: "Sil",
+    discoveredTitle: "Ağdaki Aktif Cihazlar",
+    discoveredSubtitle: "mDNS (_tailremote._tcp), yerel ağ ve Tailscale üzerinden otomatik bulunur",
+    discoveredScanning: "Ağ taranıyor...",
+    discoveredEmpty: "Yerel ağda veya Tailscale üzerinde çalışan TailRemote cihazı bulunamadı.",
+    discoverAction: "Ağı Tara",
+    discoveredSave: "Kaydet",
+    discoveredSaved: "Kayıtlı",
+    discoveredSourceMdns: "LAN · mDNS",
+    discoveredSourceLan: "LAN",
+    discoveredSourceTailscale: "Tailscale",
+    toastSavedFromDiscovery: (name: string) => `${name} kayıtlı cihazlara eklendi.`,
+    errDiscover: (e: string) => `Ağ taraması başarısız: ${e}`,
+    checkUpdates: "Güncelleme",
+    checkingUpdates: "Kontrol...",
+    updateAvailableTitle: (cur: string, next: string) => `Yeni sürüm mevcut: v${cur} → v${next}`,
+    updateReadyMeta: (name: string, mb: string) => `Paket: ${name}${mb ? ` (${mb})` : ""}`,
+    updateManualMeta: "En son sürümü GitHub Releases üzerinden indirebilirsiniz.",
+    updateNow: "Otomatik Güncelle",
+    updatingNow: "Güncelleniyor...",
+    openReleasePage: "Sürüm Sayfası",
+    toastUpToDate: (cur: string) => `Uygulama güncel (v${cur}).`,
+    errUpdateCheck: (e: string) => `Güncelleme kontrolü başarısız: ${e}`,
+    errUpdateInstall: (e: string) => `Güncelleme başarısız: ${e}`,
   },
 } as const;
 
@@ -146,6 +201,14 @@ let currentLang: Lang = (() => {
 })();
 
 let hosts: HostConfig[] = [];
+let discoveredHosts: DiscoveredHost[] = [];
+let discovering = false;
+let discoveryDone = false;
+let discoveredConnectingKey: string | null = null;
+let updateInfo: UpdateInfo | null = null;
+let checkingUpdate = false;
+let installingUpdate = false;
+let updateBannerDismissed = false;
 const runtimeMap = new Map<string, HostRuntimeState>();
 let toasts: ToastItem[] = [];
 let toastSeq = 0;
@@ -228,7 +291,135 @@ async function refreshHostStatus(host: HostConfig): Promise<void> {
 }
 
 async function refreshAllHosts(): Promise<void> {
-  await Promise.all(hosts.map((h) => refreshHostStatus(h)));
+  await Promise.all([
+    Promise.all(hosts.map((h) => refreshHostStatus(h))),
+    runDiscovery(),
+  ]);
+}
+
+function discoveredKey(d: DiscoveredHost): string {
+  return `${d.host.toLowerCase()}:${d.port}`;
+}
+
+function isDiscoveredSaved(d: DiscoveredHost): boolean {
+  const targetHost = d.host.trim().toLowerCase();
+  const targetHostname = d.hostname?.trim().toLowerCase() ?? null;
+  return hosts.some((h) => {
+    const savedHost = h.host.trim().toLowerCase();
+    return h.port === d.port && (savedHost === targetHost || (targetHostname !== null && savedHost === targetHostname));
+  });
+}
+
+function discoveredToHostConfig(d: DiscoveredHost): HostConfig {
+  return {
+    id: `discovered-${d.host.replace(/[^a-zA-Z0-9_-]/g, "-")}-${d.port}`,
+    name: d.name,
+    host: d.host,
+    port: d.port,
+    protocol: d.protocol,
+    path: d.path,
+    mac_address: null,
+    start_fullscreen: true,
+    show_cursor: false,
+  };
+}
+
+async function runDiscovery(): Promise<void> {
+  if (discovering) return;
+  discovering = true;
+  render();
+
+  try {
+    discoveredHosts = await discoverHosts();
+    discoveryDone = true;
+  } catch (err) {
+    discoveryDone = true;
+    showToast(t().errDiscover(String(err)), "error");
+  } finally {
+    discovering = false;
+    render();
+  }
+}
+
+async function handleConnectDiscovered(d: DiscoveredHost): Promise<void> {
+  const key = discoveredKey(d);
+  if (discoveredConnectingKey === key) return;
+  discoveredConnectingKey = key;
+  render();
+
+  try {
+    await openRemoteSession(discoveredToHostConfig(d));
+  } catch (err) {
+    showToast(t().errConnect(String(err)), "error");
+  } finally {
+    discoveredConnectingKey = null;
+    render();
+  }
+}
+
+async function handleSaveDiscovered(d: DiscoveredHost): Promise<void> {
+  if (isDiscoveredSaved(d)) return;
+  const record: HostConfig = {
+    id: crypto.randomUUID(),
+    name: d.name,
+    host: d.host,
+    port: d.port,
+    protocol: d.protocol,
+    path: d.path,
+    mac_address: null,
+    start_fullscreen: true,
+    show_cursor: false,
+  };
+  try {
+    hosts = await saveHosts([...hosts, record]);
+    showToast(t().toastSavedFromDiscovery(record.name), "success");
+    render();
+    const saved = hosts.find((h) => h.id === record.id) ?? record;
+    void refreshHostStatus(saved);
+  } catch (err) {
+    showToast(t().errSave(String(err)), "error");
+  }
+}
+
+async function runUpdateCheck(silent: boolean): Promise<void> {
+  if (checkingUpdate) return;
+  checkingUpdate = true;
+  if (!silent) render();
+
+  try {
+    const info = await checkForUpdate();
+    updateInfo = info;
+    if (info.update_available) {
+      updateBannerDismissed = false;
+    } else if (!silent) {
+      showToast(t().toastUpToDate(info.current_version), "success");
+    }
+  } catch (err) {
+    if (!silent) {
+      showToast(t().errUpdateCheck(String(err)), "error");
+    }
+  } finally {
+    checkingUpdate = false;
+    render();
+  }
+}
+
+async function handleInstallUpdate(): Promise<void> {
+  if (!updateInfo || !updateInfo.download_url || !updateInfo.asset_name || installingUpdate) {
+    return;
+  }
+  installingUpdate = true;
+  render();
+
+  try {
+    const outcome = await installUpdate(updateInfo.download_url, updateInfo.asset_name);
+    showToast(outcome.message, "success");
+  } catch (err) {
+    showToast(t().errUpdateInstall(String(err)), "error");
+  } finally {
+    installingUpdate = false;
+    render();
+  }
 }
 
 async function handleConnect(host: HostConfig): Promise<void> {
@@ -407,13 +598,25 @@ function buildTopbar(): HTMLElement {
   const refreshBtn = document.createElement("button");
   refreshBtn.className = "btn btn-secondary";
   refreshBtn.type = "button";
-  refreshBtn.disabled = hosts.length === 0;
+  refreshBtn.disabled = discovering;
   refreshBtn.append(createSvgIcon("M21 12a9 9 0 1 1-3-6.7L21 8 M21 3v5h-5", 15));
   const refreshText = document.createElement("span");
   refreshText.textContent = tr.scanAll;
   refreshBtn.appendChild(refreshText);
   refreshBtn.addEventListener("click", () => {
     void refreshAllHosts();
+  });
+
+  const updateBtn = document.createElement("button");
+  updateBtn.className = "btn btn-secondary";
+  updateBtn.type = "button";
+  updateBtn.disabled = checkingUpdate || installingUpdate;
+  updateBtn.append(createSvgIcon("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3", 15));
+  const updateText = document.createElement("span");
+  updateText.textContent = checkingUpdate ? tr.checkingUpdates : tr.checkUpdates;
+  updateBtn.appendChild(updateText);
+  updateBtn.addEventListener("click", () => {
+    void runUpdateCheck(false);
   });
 
   const addBtn = document.createElement("button");
@@ -425,7 +628,7 @@ function buildTopbar(): HTMLElement {
   addBtn.appendChild(addText);
   addBtn.addEventListener("click", openCreateModal);
 
-  actions.append(langSwitch, refreshBtn, addBtn);
+  actions.append(langSwitch, updateBtn, refreshBtn, addBtn);
   header.append(brand, actions);
   return header;
 }
@@ -642,7 +845,13 @@ function buildFormModal(): HTMLElement | null {
   header.append(title, closeBtn);
 
   const form = document.createElement("form");
-  form.className = "form-grid";
+  form.className = "modal-form";
+
+  const modalBody = document.createElement("div");
+  modalBody.className = "modal-body";
+
+  const grid = document.createElement("div");
+  grid.className = "form-grid";
 
   const makeField = (
     labelText: string,
@@ -755,7 +964,7 @@ function buildFormModal(): HTMLElement | null {
   cursorText.textContent = tr.fieldShowCursor;
   cursorLabel.append(cursorCheckbox, cursorText);
 
-  form.append(
+  grid.append(
     makeField(tr.fieldName, true, nameInput),
     makeField(tr.fieldHost, true, hostInput, tr.fieldHostHint),
     makeField(tr.fieldProtocol, false, protocolSelect),
@@ -770,11 +979,13 @@ function buildFormModal(): HTMLElement | null {
     const errBox = document.createElement("div");
     errBox.className = "form-error form-field full";
     errBox.textContent = modalError;
-    form.appendChild(errBox);
+    grid.appendChild(errBox);
   }
 
+  modalBody.appendChild(grid);
+
   const footer = document.createElement("div");
-  footer.className = "modal-footer form-field full";
+  footer.className = "modal-footer";
 
   const cancelBtn = document.createElement("button");
   cancelBtn.className = "btn btn-secondary";
@@ -788,7 +999,7 @@ function buildFormModal(): HTMLElement | null {
   submitBtn.textContent = existing ? tr.update : tr.save;
 
   footer.append(cancelBtn, submitBtn);
-  form.appendChild(footer);
+  form.append(modalBody, footer);
 
   form.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -885,11 +1096,214 @@ function renderToasts(): void {
   }
 }
 
+function buildDiscoveredSection(): HTMLElement {
+  const tr = t();
+  const section = document.createElement("section");
+  section.className = "discovered-section";
+
+  const header = document.createElement("div");
+  header.className = "section-header";
+
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "section-title-wrap";
+  const heading = document.createElement("h2");
+  heading.className = "section-title";
+  heading.textContent = tr.discoveredTitle;
+  const sub = document.createElement("span");
+  sub.className = "section-subtitle";
+  sub.textContent = tr.discoveredSubtitle;
+  titleWrap.append(heading, sub);
+
+  const scanBtn = document.createElement("button");
+  scanBtn.className = "btn btn-secondary";
+  scanBtn.type = "button";
+  scanBtn.disabled = discovering;
+  scanBtn.append(createSvgIcon("M12 2a10 10 0 1 0 10 10 M12 6v6l4 2", 14));
+  const scanLabel = document.createElement("span");
+  scanLabel.textContent = discovering ? tr.discoveredScanning : tr.discoverAction;
+  scanBtn.appendChild(scanLabel);
+  scanBtn.addEventListener("click", () => {
+    void runDiscovery();
+  });
+
+  header.append(titleWrap, scanBtn);
+  section.appendChild(header);
+
+  if (discovering && discoveredHosts.length === 0) {
+    const info = document.createElement("div");
+    info.className = "discovered-empty";
+    info.textContent = tr.discoveredScanning;
+    section.appendChild(info);
+    return section;
+  }
+
+  if (discoveredHosts.length === 0 && discoveryDone) {
+    const empty = document.createElement("div");
+    empty.className = "discovered-empty";
+    empty.textContent = tr.discoveredEmpty;
+    section.appendChild(empty);
+    return section;
+  }
+
+  if (discoveredHosts.length > 0) {
+    const grid = document.createElement("div");
+    grid.className = "discovered-grid";
+
+    for (const item of discoveredHosts) {
+      const card = document.createElement("article");
+      card.className = "discovered-card";
+
+      const top = document.createElement("div");
+      top.className = "card-header";
+
+      const pill = document.createElement("span");
+      pill.className = "status-pill status-online";
+      const dot = document.createElement("span");
+      dot.className = "status-dot";
+      const statusText = document.createElement("span");
+      statusText.textContent =
+        item.latency_ms !== null ? tr.onlineMs(item.latency_ms) : tr.online;
+      pill.append(dot, statusText);
+
+      const badges = document.createElement("div");
+      badges.className = "card-badges";
+      const srcBadge = document.createElement("span");
+      srcBadge.className = "source-badge";
+      srcBadge.textContent =
+        item.source === "mdns"
+          ? tr.discoveredSourceMdns
+          : item.source === "tailscale"
+            ? tr.discoveredSourceTailscale
+            : tr.discoveredSourceLan;
+      const protoBadge = document.createElement("span");
+      protoBadge.className = "meta-badge";
+      protoBadge.textContent = `${item.protocol}:${item.port}`;
+      badges.append(srcBadge, protoBadge);
+
+      top.append(pill, badges);
+
+      const body = document.createElement("div");
+      body.className = "card-body";
+      const nameEl = document.createElement("h3");
+      nameEl.className = "host-name";
+      nameEl.textContent = item.name;
+      const epEl = document.createElement("div");
+      epEl.className = "host-endpoint";
+      epEl.textContent = `${item.protocol}://${item.host}:${item.port}${item.path ?? ""}`;
+      body.append(nameEl, epEl);
+
+      const acts = document.createElement("div");
+      acts.className = "card-actions";
+
+      const key = discoveredKey(item);
+      const connectBtn = document.createElement("button");
+      connectBtn.className = "btn btn-primary btn-connect";
+      connectBtn.type = "button";
+      connectBtn.disabled = discoveredConnectingKey === key;
+      connectBtn.append(createSvgIcon("M5 3l14 9-14 9V3z", 14));
+      const connLabel = document.createElement("span");
+      connLabel.textContent = discoveredConnectingKey === key ? tr.opening : tr.connect;
+      connectBtn.appendChild(connLabel);
+      connectBtn.addEventListener("click", () => {
+        void handleConnectDiscovered(item);
+      });
+
+      const saved = isDiscoveredSaved(item);
+      const saveBtn = document.createElement("button");
+      saveBtn.className = "btn btn-secondary";
+      saveBtn.type = "button";
+      saveBtn.disabled = saved;
+      saveBtn.textContent = saved ? tr.discoveredSaved : tr.discoveredSave;
+      saveBtn.addEventListener("click", () => {
+        void handleSaveDiscovered(item);
+      });
+
+      acts.append(connectBtn, saveBtn);
+      card.append(top, body, acts);
+      grid.appendChild(card);
+    }
+
+    section.appendChild(grid);
+  }
+
+  return section;
+}
+
+function buildUpdateBanner(): HTMLElement | null {
+  if (!updateInfo || !updateInfo.update_available || updateBannerDismissed) {
+    return null;
+  }
+  const tr = t();
+  const banner = document.createElement("section");
+  banner.className = "update-banner";
+
+  const info = document.createElement("div");
+  info.className = "update-info";
+  const title = document.createElement("div");
+  title.className = "update-title";
+  title.textContent = tr.updateAvailableTitle(
+    updateInfo.current_version,
+    updateInfo.latest_version
+  );
+
+  const meta = document.createElement("div");
+  meta.className = "update-meta";
+  if (updateInfo.asset_name) {
+    const mb =
+      updateInfo.asset_size && updateInfo.asset_size > 0
+        ? `${(updateInfo.asset_size / (1024 * 1024)).toFixed(1)} MB`
+        : "";
+    meta.textContent = tr.updateReadyMeta(updateInfo.asset_name, mb);
+  } else {
+    meta.textContent = tr.updateManualMeta;
+  }
+  info.append(title, meta);
+
+  const actions = document.createElement("div");
+  actions.className = "update-actions";
+
+  if (updateInfo.download_url && updateInfo.asset_name) {
+    const installBtn = document.createElement("button");
+    installBtn.className = "btn btn-primary";
+    installBtn.type = "button";
+    installBtn.disabled = installingUpdate;
+    installBtn.textContent = installingUpdate ? tr.updatingNow : tr.updateNow;
+    installBtn.addEventListener("click", () => {
+      void handleInstallUpdate();
+    });
+    actions.appendChild(installBtn);
+  }
+
+  const releaseLink = document.createElement("a");
+  releaseLink.className = "btn btn-secondary";
+  releaseLink.href = updateInfo.release_url;
+  releaseLink.target = "_blank";
+  releaseLink.rel = "noopener noreferrer";
+  releaseLink.textContent = tr.openReleasePage;
+  releaseLink.style.textDecoration = "none";
+  actions.appendChild(releaseLink);
+
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "btn btn-ghost";
+  closeBtn.type = "button";
+  closeBtn.textContent = "✕";
+  closeBtn.addEventListener("click", () => {
+    updateBannerDismissed = true;
+    render();
+  });
+  actions.appendChild(closeBtn);
+
+  banner.append(info, actions);
+  return banner;
+}
+
 function render(): void {
   const shell = document.createElement("main");
   shell.className = "app-shell";
 
   shell.appendChild(buildTopbar());
+  const updateBanner = buildUpdateBanner();
+  if (updateBanner) shell.appendChild(updateBanner);
   shell.appendChild(buildShortcutBar());
 
   if (hosts.length === 0) {
@@ -902,6 +1316,8 @@ function render(): void {
     }
     shell.appendChild(grid);
   }
+
+  shell.appendChild(buildDiscoveredSection());
 
   const formModal = buildFormModal();
   if (formModal) shell.appendChild(formModal);
@@ -929,8 +1345,10 @@ async function bootstrap(): Promise<void> {
     hosts = await loadHosts();
     render();
     if (hosts.length > 0) {
-      void refreshAllHosts();
+      void Promise.all(hosts.map((h) => refreshHostStatus(h)));
     }
+    void runDiscovery();
+    void runUpdateCheck(true);
   } catch (err) {
     showToast(t().errLoad(String(err)), "error");
   }

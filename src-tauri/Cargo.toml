@@ -1,6 +1,6 @@
 [package]
 name = "tailremote-client"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight native desktop launcher and WebRTC/HEVC viewer for TailRemote hosts"
 authors = ["TailRemote Desktop Client Contributors"]
 edition = "2021"

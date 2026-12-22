@@ -18,6 +18,34 @@ export interface HostStatus {
   error: string | null;
 }
 
+export interface DiscoveredHost {
+  name: string;
+  host: string;
+  hostname: string | null;
+  port: number;
+  protocol: Protocol;
+  path: string | null;
+  source: string;
+  latency_ms: number | null;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string | null;
+  asset_name: string | null;
+  asset_size: number | null;
+  download_url: string | null;
+}
+
+export interface InstallOutcome {
+  action: string;
+  message: string;
+  file_path: string | null;
+}
+
 export type CheckState = "idle" | "checking" | "online" | "offline";
 
 export interface HostRuntimeState {
