@@ -326,37 +326,231 @@ const VIEWER_INIT_SCRIPT: &str = r###"
   };
 
   let cursorObserver = null;
+  let cursorOverlayApi = null;
+  let hudHovered = false;
+
+  function setCursorOverlayHoveringHud(hovered) {
+    hudHovered = hovered;
+    if (cursorOverlayApi) {
+      cursorOverlayApi.syncVisibility();
+    }
+  }
+
+  function clearForcedInlineCursors() {
+    const forced = document.querySelectorAll('[data-tr-cursor-forced]');
+    for (const el of forced) {
+      el.removeAttribute('data-tr-cursor-forced');
+      if (el.style && el.style.getPropertyValue('cursor') === 'none') {
+        el.style.removeProperty('cursor');
+      }
+    }
+  }
+
+  function forceStreamCursorNone(el) {
+    if (
+      !el ||
+      el.nodeType !== 1 ||
+      el.id === 'tailremote-hud-host' ||
+      el.id === 'tailremote-cursor-overlay' ||
+      !el.style
+    ) {
+      return;
+    }
+    const curVal = el.style.getPropertyValue('cursor');
+    const curPrio = el.style.getPropertyPriority('cursor');
+    if (curVal && (curVal !== 'none' || curPrio !== 'important')) {
+      el.setAttribute('data-tr-cursor-forced', '1');
+      el.style.setProperty('cursor', 'none', 'important');
+    }
+  }
+
+  function mountCursorOverlay() {
+    if (cursorOverlayApi) return cursorOverlayApi;
+    const existing = document.getElementById('tailremote-cursor-overlay');
+    if (existing) existing.remove();
+
+    const host = document.createElement('div');
+    host.id = 'tailremote-cursor-overlay';
+    host.style.cssText =
+      'position:fixed;inset:0;z-index:2147483646;pointer-events:none;display:none;overflow:hidden;';
+
+    const shadow = host.attachShadow({ mode: 'closed' });
+    const style = document.createElement('style');
+    style.textContent = [
+      '.tr-ptr{position:fixed;top:0;left:0;pointer-events:none;will-change:transform,opacity;margin:-1px 0 0 -1px;}',
+      '.tr-arrow{display:block;width:22px;height:22px;filter:drop-shadow(0 1px 2px rgba(0,0,0,0.8));}',
+    ].join('');
+
+    const ptr = document.createElement('div');
+    ptr.className = 'tr-ptr';
+
+    const arrowSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    arrowSvg.setAttribute('viewBox', '0 0 24 24');
+    arrowSvg.setAttribute('class', 'tr-arrow');
+    const arrowPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    arrowPath.setAttribute(
+      'd',
+      'M1.5 1.5 L1.5 19.5 L6.2 15.2 L9.6 22 L12.2 20.7 L8.8 13.9 L15.2 13.9 Z'
+    );
+    arrowPath.setAttribute('fill', '#ffffff');
+    arrowPath.setAttribute('stroke', '#090d16');
+    arrowPath.setAttribute('stroke-width', '1.6');
+    arrowPath.setAttribute('stroke-linejoin', 'round');
+    arrowSvg.appendChild(arrowPath);
+
+    ptr.appendChild(arrowSvg);
+    shadow.append(style, ptr);
+    (document.documentElement || document.body).appendChild(host);
+
+    let px = Math.round(window.innerWidth / 2);
+    let py = Math.round(window.innerHeight / 2);
+    let insideWindow = true;
+    let lastDrawnX = NaN;
+    let lastDrawnY = NaN;
+
+    const syncVisibility = () => {
+      const visible = showCursor && !hudHovered && (insideWindow || Boolean(document.pointerLockElement));
+      host.style.display = visible ? 'block' : 'none';
+      if (visible && (px !== lastDrawnX || py !== lastDrawnY)) {
+        lastDrawnX = px;
+        lastDrawnY = py;
+        ptr.style.transform = 'translate3d(' + px + 'px,' + py + 'px,0)';
+      }
+    };
+
+    const updatePos = (x, y) => {
+      const w = window.innerWidth || 1;
+      const h = window.innerHeight || 1;
+      px = Math.max(0, Math.min(w, x));
+      py = Math.max(0, Math.min(h, y));
+      insideWindow = true;
+      if (!showCursor) return;
+      if (host.style.display !== 'block' && !hudHovered) {
+        host.style.display = 'block';
+      }
+      if (px !== lastDrawnX || py !== lastDrawnY) {
+        lastDrawnX = px;
+        lastDrawnY = py;
+        ptr.style.transform = 'translate3d(' + px + 'px,' + py + 'px,0)';
+      }
+    };
+
+    const onPointerMove = (ev) => {
+      if (!showCursor) return;
+      if (document.pointerLockElement) {
+        updatePos(px + (ev.movementX || 0), py + (ev.movementY || 0));
+      } else if (typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+        updatePos(ev.clientX, ev.clientY);
+      }
+    };
+
+    const onMouseMoveFallback = (ev) => {
+      if (!showCursor || document.pointerLockElement) return;
+      if (typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+        updatePos(ev.clientX, ev.clientY);
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove, { capture: true, passive: true });
+    window.addEventListener('mousemove', onMouseMoveFallback, { capture: true, passive: true });
+    window.addEventListener(
+      'pointerdown',
+      (ev) => {
+        if (!showCursor) return;
+        if (!document.pointerLockElement && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+          updatePos(ev.clientX, ev.clientY);
+        }
+      },
+      { capture: true, passive: true }
+    );
+    document.addEventListener('pointerlockchange', syncVisibility);
+    document.addEventListener('mouseleave', () => {
+      if (!document.pointerLockElement) {
+        insideWindow = false;
+        syncVisibility();
+      }
+    });
+    document.addEventListener('mouseenter', (ev) => {
+      insideWindow = true;
+      if (typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+        updatePos(ev.clientX, ev.clientY);
+      } else {
+        syncVisibility();
+      }
+    });
+    window.addEventListener('blur', () => {
+      if (!document.pointerLockElement) {
+        insideWindow = false;
+        syncVisibility();
+      }
+    });
+
+    cursorOverlayApi = {
+      host,
+      syncVisibility,
+      ensureMounted() {
+        const root = document.documentElement || document.body;
+        if (root && host.parentNode !== root) {
+          root.appendChild(host);
+        }
+        syncVisibility();
+      },
+    };
+    return cursorOverlayApi;
+  }
+
   function applyCursorStyle(enabled) {
     const styleId = 'tailremote-cursor-style';
     let styleEl = document.getElementById(styleId);
+    const parent = document.head || document.documentElement;
     if (enabled) {
       if (!styleEl) {
         styleEl = document.createElement('style');
         styleEl.id = styleId;
         styleEl.textContent =
-          'html, body, body *:not(button):not(a):not(input):not(textarea):not(select) { cursor: default !important; }';
-        (document.head || document.documentElement).appendChild(styleEl);
+          'html:root, html:root body, html:root body *:not(#tailremote-hud-host):not(#tailremote-cursor-overlay), ' +
+          'html:root :fullscreen, html:root :fullscreen *:not(#tailremote-hud-host):not(#tailremote-cursor-overlay) ' +
+          '{ cursor: none !important; }';
+        if (parent) parent.appendChild(styleEl);
+      } else if (parent && parent.lastElementChild !== styleEl) {
+        parent.appendChild(styleEl);
       }
+
+      for (const el of document.querySelectorAll('video, canvas, [data-stage], [tabindex]')) {
+        forceStreamCursorNone(el);
+      }
+
+      const overlay = mountCursorOverlay();
+      if (overlay) overlay.ensureMounted();
+
       if (!cursorObserver && document.documentElement) {
         cursorObserver = new MutationObserver((mutations) => {
           if (!showCursor) return;
+          const p = document.head || document.documentElement;
+          const s = document.getElementById(styleId);
+          if (s && p && p.lastElementChild !== s) {
+            p.appendChild(s);
+          }
+          if (cursorOverlayApi) {
+            cursorOverlayApi.ensureMounted();
+          }
           for (const m of mutations) {
-            const el = m.target;
-            if (
-              el &&
-              el.nodeType === 1 &&
-              el.id !== 'tailremote-hud-host' &&
-              el.style &&
-              el.style.getPropertyValue('cursor') === 'none'
-            ) {
-              el.style.setProperty('cursor', 'default', 'important');
+            if (m.type === 'attributes') {
+              forceStreamCursorNone(m.target);
+            } else if (m.type === 'childList') {
+              for (const node of m.addedNodes) {
+                if (node && node.nodeType === 1) {
+                  forceStreamCursorNone(node);
+                }
+              }
             }
           }
         });
         cursorObserver.observe(document.documentElement, {
           attributes: true,
+          childList: true,
           subtree: true,
-          attributeFilter: ['style'],
+          attributeFilter: ['style', 'class'],
         });
       }
     } else {
@@ -364,6 +558,10 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       if (cursorObserver) {
         cursorObserver.disconnect();
         cursorObserver = null;
+      }
+      clearForcedInlineCursors();
+      if (cursorOverlayApi) {
+        cursorOverlayApi.syncVisibility();
       }
     }
   }
@@ -414,7 +612,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     host.id = 'tailremote-hud-host';
     // Keep pointer-events disabled on wrapper so TailRemote's top-center controls never get blocked.
     host.style.cssText =
-      'position:fixed;top:0;right:16px;z-index:2147483647;pointer-events:none;display:flex;flex-direction:column;align-items:flex-end;gap:8px;';
+      'position:fixed;top:0;right:16px;z-index:2147483647;pointer-events:none;cursor:auto !important;display:flex;flex-direction:column;align-items:flex-end;gap:8px;';
 
     const shadow = host.attachShadow({ mode: 'closed' });
     const bar = document.createElement('div');
@@ -435,6 +633,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       'opacity:0',
       'visibility:hidden',
       'pointer-events:none',
+      'cursor:default',
       'transition:transform 0.16s ease,opacity 0.16s ease',
     ].join(';');
 
@@ -570,10 +769,12 @@ const VIEWER_INIT_SCRIPT: &str = r###"
 
     bar.addEventListener('mouseenter', () => {
       hoveringBar = true;
+      setCursorOverlayHoveringHud(true);
       showBar();
     });
     bar.addEventListener('mouseleave', () => {
       hoveringBar = false;
+      setCursorOverlayHoveringHud(false);
       scheduleHide();
     });
     window.addEventListener('mousemove', (ev) => {
