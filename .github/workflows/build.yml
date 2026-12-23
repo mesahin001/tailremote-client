@@ -24,7 +24,7 @@ jobs:
               src-tauri/target/release/bundle/nsis/*.exe
               src-tauri/target/release/bundle/msi/*.msi
           - name: macos-universal
-            os: macos-14
+            os: macos-latest
             args: "--target universal-apple-darwin"
             artifact_paths: |
               src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
@@ -51,7 +51,7 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.os == 'macos-14' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
@@ -74,7 +74,7 @@ jobs:
         run: npm ci
 
       - name: Configure optional Apple signing & notarization
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-latest'
         env:
           CERT_B64: ${{ secrets.APPLE_CERTIFICATE }}
           CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -156,7 +156,7 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build.result == 'success' || needs.build.result == 'failure' || needs.build.result == 'cancelled')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -164,15 +164,19 @@ jobs:
       attestations: write
 
     steps:
-      - name: Download all build artifacts
+      - name: Download available build artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts
 
-      - name: Generate SHA-256 checksums
+      - name: Collect release files and SHA-256 checksums
         run: |
           mkdir -p release-files
           find release-artifacts -type f -exec cp -n {} release-files/ \;
+          if [ -z "$(ls -A release-files)" ]; then
+            echo "No build artifacts were produced by any job."
+            exit 1
+          fi
           (cd release-files && sha256sum * > ../SHA256SUMS.txt)
 
       - name: Generate Build Provenance Attestation (public repositories)

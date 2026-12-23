@@ -2756,7 +2756,7 @@ dependencies = [
 
 [[package]]
 name = "tailremote-client"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "gdk",
  "glib",
