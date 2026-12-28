@@ -13,6 +13,7 @@ use std::os::windows::process::CommandExt;
 const MDNS_ADDR: &str = "224.0.0.251:5353";
 const TAILREMOTE_MDNS_SERVICE: &str = "_tailremote._tcp.local.";
 const MDNS_LISTEN_MS: u64 = 750;
+const REVERSE_LOOKUP_MS: u64 = 500;
 const LAN_CONNECT_TIMEOUT_MS: u64 = 320;
 const TAILSCALE_CONNECT_TIMEOUT_MS: u64 = 550;
 const PROBE_READ_TIMEOUT_MS: u64 = 400;
@@ -28,6 +29,85 @@ pub struct DiscoveredHost {
     pub path: Option<String>,
     pub source: String,
     pub latency_ms: Option<u64>,
+    /// Every lowercase address and host name known for this machine, used to recognise it
+    /// when the same device is saved or found again under a different address.
+    pub aliases: Vec<String>,
+    #[serde(skip)]
+    device_id: Option<String>,
+}
+
+/// Host names that say nothing about which machine they belong to.
+fn is_generic_name(name: &str) -> bool {
+    matches!(name, "" | "localhost" | "tailremote" | "tailscale host")
+}
+
+/// Expands an address or host name to its comparable forms: `nuc.tail1.ts.net` also gives `nuc`.
+fn alias_forms(raw: &str) -> Vec<String> {
+    let full = raw
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if full.parse::<IpAddr>().is_ok() {
+        return vec![full];
+    }
+    let short = full.split('.').next().unwrap_or("").to_string();
+    let mut out = Vec::new();
+    for name in [full, short] {
+        if !is_generic_name(&name) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn collect_aliases<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for alias in raw.into_iter().flat_map(alias_forms) {
+        if !out.contains(&alias) {
+            out.push(alias);
+        }
+    }
+    out
+}
+
+fn is_same_device(a: &DiscoveredHost, b: &DiscoveredHost) -> bool {
+    if let (Some(x), Some(y)) = (&a.device_id, &b.device_id) {
+        return x == y;
+    }
+    a.aliases.iter().any(|alias| b.aliases.contains(alias))
+}
+
+/// Collapses all endpoints of one machine (LAN, Tailscale, mDNS, several ports) into one entry.
+/// `items` must be ordered by preference: the first endpoint of a machine is the one shown.
+fn merge_same_devices(items: Vec<DiscoveredHost>) -> Vec<DiscoveredHost> {
+    let mut merged: Vec<DiscoveredHost> = Vec::new();
+    for item in items {
+        // One entry can link two groups that looked unrelated so far.
+        let (mut same, rest): (Vec<_>, Vec<_>) =
+            merged.into_iter().partition(|m| is_same_device(m, &item));
+        merged = rest;
+        same.push(item);
+
+        let mut group = same.into_iter();
+        let Some(mut first) = group.next() else {
+            continue;
+        };
+        for other in group {
+            if first.latency_ms.is_none() && first.host == other.host && first.port == other.port {
+                first.latency_ms = other.latency_ms;
+            }
+            first.hostname = first.hostname.or(other.hostname);
+            first.device_id = first.device_id.or(other.device_id);
+            for alias in other.aliases {
+                if !first.aliases.contains(&alias) {
+                    first.aliases.push(alias);
+                }
+            }
+        }
+        merged.push(first);
+    }
+    merged
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,13 +365,14 @@ fn discover_mdns_sync() -> Vec<DiscoveredHost> {
                 .copied()
         });
 
-        let host_addr = ip_opt
+        let mut host_addr = ip_opt
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| target.clone());
+        let mut port = *port;
 
-        let proto = txt
+        let mut proto = txt
             .and_then(|t| {
-                if let Some(p) = t.get("proto").or_else(|| t.get("protocol")) {
+                if let Some(p) = t.get("scheme").or_else(|| t.get("proto")).or_else(|| t.get("protocol")) {
                     let p = p.to_ascii_lowercase();
                     if p == "https" || p == "http" {
                         return Some(p);
@@ -305,12 +386,32 @@ fn discover_mdns_sync() -> Vec<DiscoveredHost> {
                 None
             })
             .unwrap_or_else(|| {
-                if *port == 7443 {
+                if port == 7443 {
                     "https".to_string()
                 } else {
                     "http".to_string()
                 }
             });
+
+        let mut aliases = vec![host_addr.clone(), target.clone()];
+        if let Some(ips) = parsed.addrs.get(&target_key) {
+            aliases.extend(ips.iter().map(|ip| ip.to_string()));
+        }
+        // `url` is the host's Tailscale address. Without a `scheme` the LAN port is not served
+        // at all, so that address is the only one that works.
+        let ts_url = txt
+            .and_then(|t| t.get("url"))
+            .and_then(|u| url::Url::parse(u).ok());
+        if let Some(ts_host) = ts_url.as_ref().and_then(|u| u.host_str()) {
+            aliases.push(ts_host.to_string());
+            if txt.is_some_and(|t| !t.contains_key("scheme")) {
+                host_addr = ts_host.to_string();
+                if let Some(url) = &ts_url {
+                    proto = url.scheme().to_string();
+                    port = url.port_or_known_default().unwrap_or(port);
+                }
+            }
+        }
 
         let path = txt
             .and_then(|t| t.get("path"))
@@ -327,15 +428,57 @@ fn discover_mdns_sync() -> Vec<DiscoveredHost> {
             name: display_name,
             host: host_addr,
             hostname: Some(target.clone()),
-            port: *port,
+            port,
             protocol: proto,
             path,
             source: "mdns".to_string(),
             latency_ms: None,
+            aliases: collect_aliases(aliases.iter().map(String::as_str)),
+            device_id: txt
+                .and_then(|t| t.get("id"))
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty()),
         });
     }
 
     out
+}
+
+fn reverse_dns_name(ip: Ipv4Addr) -> String {
+    let [a, b, c, d] = ip.octets();
+    format!("{d}.{c}.{b}.{a}.in-addr.arpa")
+}
+
+/// Asks the machines behind `ips` for their mDNS host name. A computer with both cable and Wi-Fi
+/// answers the service query with only some of its addresses; the shared name links the rest.
+fn lookup_names_sync(ips: &[Ipv4Addr]) -> HashMap<Ipv4Addr, String> {
+    let mut names = HashMap::new();
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+        return names;
+    };
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(60)));
+    for ip in ips {
+        let query = build_mdns_ptr_query(&reverse_dns_name(*ip), true);
+        // Directly to the machine and to the group: some systems answer only one of the two.
+        let _ = socket.send_to(&query, (*ip, 5353));
+        let _ = socket.send_to(&query, MDNS_ADDR);
+    }
+
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_millis(REVERSE_LOOKUP_MS);
+    while names.len() < ips.len() && Instant::now() < deadline {
+        let Ok((n, _)) = socket.recv_from(&mut buf) else {
+            continue;
+        };
+        let mut parsed = MdnsParsed::default();
+        parse_mdns_packet(&buf[..n], &mut parsed);
+        for (key, target) in parsed.ptrs {
+            if let Some(ip) = ips.iter().find(|ip| reverse_dns_name(**ip) == key) {
+                names.insert(*ip, target);
+            }
+        }
+    }
+    names
 }
 
 /// Minimal TLS 1.2 ClientHello packet so we can distinguish a real TLS listener from random TCP ports.
@@ -434,6 +577,17 @@ fn is_private_lan_v4(ip: Ipv4Addr) -> bool {
     o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
 }
 
+/// True for any address of this computer. Connecting a UDP socket sends nothing; the system only
+/// picks the source address, which equals the target when the target is this machine.
+fn is_own_address(ip: Ipv4Addr) -> bool {
+    UdpSocket::bind("0.0.0.0:0")
+        .and_then(|sock| {
+            sock.connect((ip, 9))?;
+            sock.local_addr()
+        })
+        .is_ok_and(|local| local.ip() == IpAddr::V4(ip))
+}
+
 fn detect_local_lan_ips() -> Vec<Ipv4Addr> {
     let probe_targets = ["8.8.8.8:80", "192.168.1.1:80", "192.168.0.1:80", "10.0.0.1:80"];
     let mut found = Vec::new();
@@ -474,10 +628,11 @@ async fn discover_lan_hosts() -> Vec<DiscoveredHost> {
     for local_ip in local_ips {
         let o = local_ip.octets();
         for host_octet in 1u8..=254 {
-            if host_octet == o[3] {
+            let addr = Ipv4Addr::new(o[0], o[1], o[2], host_octet);
+            if is_own_address(addr) {
                 continue;
             }
-            let ip = format!("{}.{}.{}.{}", o[0], o[1], o[2], host_octet);
+            let ip = addr.to_string();
             targets.push((ip.clone(), 7444));
             targets.push((ip, 7443));
         }
@@ -499,6 +654,8 @@ async fn discover_lan_hosts() -> Vec<DiscoveredHost> {
         for handle in handles {
             if let Ok(Some((ip, port, proto, latency))) = handle.await {
                 discovered.push(DiscoveredHost {
+                    aliases: vec![ip.clone()],
+                    device_id: None,
                     name: ip.clone(),
                     host: ip,
                     hostname: None,
@@ -515,7 +672,50 @@ async fn discover_lan_hosts() -> Vec<DiscoveredHost> {
     discovered
 }
 
-fn read_tailscale_peers_sync() -> Vec<(String, String)> {
+struct TailscalePeer {
+    name: String,
+    ip: String,
+    aliases: Vec<String>,
+}
+
+fn parse_tailscale_peer(peer: &serde_json::Value) -> Option<TailscalePeer> {
+    let text = |key: &str| {
+        peer.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    if !peer.get("Online").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    let ips: Vec<&str> = peer
+        .get("TailscaleIPs")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let ip = ips.iter().find(|s| !s.contains(':')).or(ips.first())?.to_string();
+
+    let dns_name = text("DNSName");
+    let name = text("HostName")
+        .or_else(|| dns_name.and_then(|s| s.split('.').next()))
+        .unwrap_or("Tailscale Host")
+        .to_string();
+
+    // For a direct connection CurAddr is the peer's real address, which on the same network
+    // is exactly the LAN address the subnet scan finds.
+    let lan_ip = text("CurAddr")
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .and_then(|addr| match addr.ip() {
+            IpAddr::V4(v4) if is_private_lan_v4(v4) => Some(v4.to_string()),
+            _ => None,
+        });
+
+    let aliases = collect_aliases(ips.iter().copied().chain(dns_name).chain(lan_ip.as_deref()));
+    Some(TailscalePeer { name, ip, aliases })
+}
+
+fn read_tailscale_peers_sync() -> Vec<TailscalePeer> {
     let mut cmd = std::process::Command::new("tailscale");
     cmd.args(["status", "--json"]);
     #[cfg(target_os = "windows")]
@@ -534,37 +734,7 @@ fn read_tailscale_peers_sync() -> Vec<(String, String)> {
         return Vec::new();
     };
 
-    let mut out = Vec::new();
-    for peer in peers.values() {
-        let online = peer.get("Online").and_then(|v| v.as_bool()).unwrap_or(false);
-        if !online {
-            continue;
-        }
-        let name = peer
-            .get("HostName")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                peer.get("DNSName")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim_end_matches('.').split('.').next().unwrap_or(s))
-            })
-            .unwrap_or("Tailscale Host")
-            .to_string();
-
-        if let Some(ips) = peer.get("TailscaleIPs").and_then(|v| v.as_array()) {
-            if let Some(ip) = ips
-                .iter()
-                .filter_map(|v| v.as_str())
-                .find(|s| !s.contains(':'))
-                .or_else(|| ips.first().and_then(|v| v.as_str()))
-            {
-                out.push((name, ip.to_string()));
-            }
-        }
-    }
-    out
+    peers.values().filter_map(parse_tailscale_peer).collect()
 }
 
 async fn discover_tailscale_hosts() -> Vec<DiscoveredHost> {
@@ -576,10 +746,11 @@ async fn discover_tailscale_hosts() -> Vec<DiscoveredHost> {
     }
 
     let mut handles = Vec::new();
-    for (name, ip) in peers {
+    for peer in peers {
         for port in [7443u16, 7444u16] {
-            let name_c = name.clone();
-            let ip_c = ip.clone();
+            let name_c = peer.name.clone();
+            let ip_c = peer.ip.clone();
+            let aliases = peer.aliases.clone();
             handles.push(tauri::async_runtime::spawn(async move {
                 probe_tailremote_endpoint(ip_c.clone(), port, TAILSCALE_CONNECT_TIMEOUT_MS)
                     .await
@@ -592,6 +763,8 @@ async fn discover_tailscale_hosts() -> Vec<DiscoveredHost> {
                         path: None,
                         source: "tailscale".to_string(),
                         latency_ms: Some(latency),
+                        aliases,
+                        device_id: None,
                     })
             }));
         }
@@ -614,34 +787,37 @@ pub async fn discover_hosts() -> Result<Vec<DiscoveredHost>, String> {
     let lan_handle = tauri::async_runtime::spawn(discover_lan_hosts());
     let ts_handle = tauri::async_runtime::spawn(discover_tailscale_hosts());
 
-    let mdns_hosts = mdns_handle.await.unwrap_or_default();
+    let mut mdns_hosts = mdns_handle.await.unwrap_or_default();
+    // This computer announces itself too.
+    mdns_hosts.retain(|d| !d.host.parse().is_ok_and(is_own_address));
     let lan_res = lan_handle.await.unwrap_or_default();
     let ts_res = ts_handle.await.unwrap_or_default();
 
-    let mut merged: HashMap<(String, u16), DiscoveredHost> = HashMap::new();
+    // Preference: mDNS (has name/path metadata) > Tailscale > LAN subnet scan.
+    let mut list =
+        merge_same_devices(mdns_hosts.into_iter().chain(ts_res).chain(lan_res).collect());
 
-    // Priority: mDNS (has rich name/path metadata) > Tailscale > LAN subnet scan.
-    for item in lan_res.into_iter().chain(ts_res).chain(mdns_hosts) {
-        let key = (item.host.to_ascii_lowercase(), item.port);
-        match merged.get_mut(&key) {
-            Some(existing) => {
-                if item.source == "mdns" {
-                    existing.name = item.name;
-                    existing.hostname = item.hostname.or(existing.hostname.take());
-                    existing.protocol = item.protocol;
-                    existing.path = item.path.or(existing.path.take());
-                    existing.source = "mdns".to_string();
-                } else if existing.latency_ms.is_none() {
-                    existing.latency_ms = item.latency_ms;
-                }
-            }
-            None => {
-                merged.insert(key, item);
+    // Entries known only by address may still be a second address of a listed machine.
+    let unnamed: Vec<Ipv4Addr> = list
+        .iter()
+        .filter(|d| d.source == "lan")
+        .filter_map(|d| d.host.parse().ok())
+        .collect();
+    if !unnamed.is_empty() {
+        let names = tauri::async_runtime::spawn_blocking(move || lookup_names_sync(&unnamed))
+            .await
+            .unwrap_or_default();
+        for item in list.iter_mut().filter(|d| d.source == "lan") {
+            let name = item.host.parse().ok().and_then(|ip| names.get(&ip));
+            if let Some(name) = name {
+                item.aliases.extend(alias_forms(name));
+                item.name = friendly_instance_name("", Some(name));
+                item.hostname = Some(name.clone());
             }
         }
+        list.sort_by_key(|d| d.source == "lan");
+        list = merge_same_devices(list);
     }
-
-    let mut list: Vec<DiscoveredHost> = merged.into_values().collect();
     list.sort_by(|a, b| {
         a.name
             .to_ascii_lowercase()
@@ -747,6 +923,75 @@ mod tests {
         assert_eq!(
             classify_http_response("http/1.1 200 ok\r\n\r\n<title>router admin</title>"),
             ProbeResult::HttpOther
+        );
+    }
+
+    fn found(source: &str, host: &str, port: u16, aliases: &[&str]) -> DiscoveredHost {
+        DiscoveredHost {
+            name: host.to_string(),
+            host: host.to_string(),
+            hostname: None,
+            port,
+            protocol: "http".to_string(),
+            path: None,
+            source: source.to_string(),
+            latency_ms: (source != "mdns").then_some(3),
+            aliases: collect_aliases(aliases.iter().copied()),
+            device_id: None,
+        }
+    }
+
+    #[test]
+    fn shows_one_entry_per_machine() {
+        let list = merge_same_devices(vec![
+            found("mdns", "192.168.1.5", 7444, &["192.168.1.5", "nuc.local"]),
+            found("tailscale", "100.64.0.5", 7443, &["100.64.0.5", "nuc.tail1.ts.net."]),
+            found("lan", "192.168.1.5", 7444, &["192.168.1.5"]),
+            found("lan", "192.168.1.5", 7443, &["192.168.1.5"]),
+            found("lan", "192.168.1.9", 7444, &["192.168.1.9"]),
+        ]);
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].source.as_str(), list[0].port), ("mdns", 7444));
+        assert_eq!(list[0].latency_ms, Some(3));
+        for alias in ["192.168.1.5", "100.64.0.5", "nuc", "nuc.tail1.ts.net"] {
+            assert!(list[0].aliases.iter().any(|a| a == alias), "{alias}");
+        }
+    }
+
+    #[test]
+    fn keeps_machines_with_different_device_ids_apart() {
+        let mut a = found("mdns", "192.168.1.5", 7444, &["192.168.1.5", "desktop.local"]);
+        let mut b = found("mdns", "192.168.1.6", 7444, &["192.168.1.6", "desktop.local"]);
+        a.device_id = Some("a".into());
+        b.device_id = Some("b".into());
+        assert_eq!(merge_same_devices(vec![a, b]).len(), 2);
+    }
+
+    #[test]
+    fn links_tailscale_peer_to_its_lan_address() {
+        let peer = serde_json::json!({
+            "Online": true, "HostName": "Office", "DNSName": "office.tail1.ts.net.",
+            "TailscaleIPs": ["100.64.0.7", "fd7a::7"], "CurAddr": "192.168.1.7:41641"
+        });
+        let peer = parse_tailscale_peer(&peer).unwrap();
+        assert_eq!(peer.ip, "100.64.0.7");
+        assert!(peer.aliases.contains(&"192.168.1.7".to_string()));
+        assert!(peer.aliases.contains(&"office".to_string()));
+        // Localhost-style names must never link two machines.
+        assert!(alias_forms("localhost").is_empty());
+    }
+
+    #[test]
+    fn recognises_own_addresses() {
+        assert!(is_own_address(Ipv4Addr::LOCALHOST));
+        assert!(!is_own_address(Ipv4Addr::new(192, 0, 2, 1)));
+    }
+
+    #[test]
+    fn builds_reverse_lookup_names() {
+        assert_eq!(
+            reverse_dns_name(Ipv4Addr::new(192, 168, 1, 50)),
+            "50.1.168.192.in-addr.arpa"
         );
     }
 }

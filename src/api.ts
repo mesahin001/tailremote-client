@@ -4,6 +4,7 @@ import type {
   HostConfig,
   HostStatus,
   InstallOutcome,
+  OpenOutcome,
   UpdateInfo,
 } from "./types";
 
@@ -31,13 +32,13 @@ export async function checkForUpdate(): Promise<UpdateInfo> {
   return invoke<UpdateInfo>("check_for_update");
 }
 
-export async function installUpdate(
-  downloadUrl: string,
-  assetName: string
-): Promise<InstallOutcome> {
-  return invoke<InstallOutcome>("install_update", { downloadUrl, assetName });
+export async function installUpdate(): Promise<InstallOutcome> {
+  return invoke<InstallOutcome>("install_update");
 }
 
-export async function openRemoteSession(host: HostConfig): Promise<void> {
-  return invoke<void>("open_remote_session", { host });
+export async function openRemoteSession(
+  host: HostConfig,
+  trustKey: string | null = null
+): Promise<OpenOutcome> {
+  return invoke<OpenOutcome>("open_remote_session", { host, trustKey });
 }

@@ -4,7 +4,7 @@
 
 **TailRemote Desktop Client** is a lightweight, high-performance native desktop launcher and viewer built with **Tauri v2** (Rust backend + clean TypeScript/CSS frontend) for connecting to TailRemote hosts without browser tabs, address bars, or fullscreen limitations.
 
-Video and audio streaming run through TailRemote's native WebRTC / HEVC web interface using **WebView2 (Windows)**, **WKWebView (macOS)**, and **WebKitGTK (Linux)** hardware acceleration.
+Video and audio streaming run through TailRemote's native WebRTC / HEVC web interface using **WebView2 (Windows)**, **WKWebView (macOS)**, and a dedicated **Chrome/Chromium window (Linux)**.
 
 ---
 
@@ -14,24 +14,28 @@ Video and audio streaming run through TailRemote's native WebRTC / HEVC web inte
   - Clean, dark-mode UI with instant startup and small binary footprint.
   - Add, edit, and delete hosts stored locally in `hosts.json` inside the OS Tauri app data directory.
   - Full URL & token/path support — paste full TailRemote links like `http://192.168.1.50:7444/display/DISPLAY1` or `http://192.168.1.50:7444/t/<TOKEN>` directly into the Host field and protocol, host, port, and path are parsed automatically.
-  - **Automatic Host Discovery:** Scans the local network via mDNS (`_tailremote._tcp`), LAN subnet probing (`7444`/`7443`), and active Tailscale peers (`tailscale status --json`) so running TailRemote hosts appear automatically on the launcher for one-click connect or save.
-  - **Built-in Auto-Updater:** Checks GitHub Releases (`releases/latest`) automatically on startup (plus a manual **Check Updates** button) and downloads/applies the matching platform package (`.exe` / `-setup.exe` / `.msi` on Windows, self-replacing `.AppImage` or `.deb` on Linux, `.dmg` on macOS).
+  - **Automatic Host Discovery:** Scans the local network via mDNS (`_tailremote._tcp`), LAN subnet probing (`7444`/`7443`), and active Tailscale peers (`tailscale status --json`) at startup and every two minutes while the launcher is visible. Each machine is listed once, even if it answers on several addresses or ports, and hosts you already saved are left out.
+  - **Silent Auto-Updater:** Checks GitHub Releases on startup and every six hours, then installs a new version in place and restarts, without an uninstall step. An open remote session is never interrupted.
+    - Windows setup and portable `.exe`, AppImage, plain Linux binary, and macOS `.app` update without any prompt. `.msi` and `.deb` are system-wide packages, so they update from the **Update Now** button and the OS asks for administrator approval.
+    - Every download must match `SHA256SUMS.txt` from the same release, otherwise it is not installed.
+    - On AppImage, plain Linux binary, and macOS, the previous version is restored if the new one cannot be put in place or fails right after starting.
   - Async Rust TCP reachability & latency (`ms`) check (`check_host_online`), plus pre-flight check before launching fullscreen.
   - **Wake-on-LAN (WoL):** Send a UDP broadcast Magic Packet (`255.255.255.255:9`) when a MAC address is configured.
   - Built-in **EN / TR** language switcher.
 - **Native Remote Viewer Window:**
   - Opens a dedicated, address-bar-free window titled `TailRemote - <Host Name>`.
-  - **Windows WebView2:** Uses an isolated `viewer-profile` data directory with `--ignore-certificate-errors`, `--autoplay-policy=no-user-gesture-required`, `--enable-features=PlatformHEVCDecoderSupport`, and disabled browser accelerator keys (`F5`, `F12`, `Ctrl+F`, etc.) so keys aren't hijacked during gaming/remote sessions.
-  - **Linux WebKitGTK:** Enables WebRTC (`enable-webrtc`), media streams, hardware acceleration, and self-signed TLS tolerance, and exits fullscreen cleanly with a recovery screen on load errors.
-  - **Cross-Platform `http://` Loopback Bridge:** For plain `http://` LAN hosts (where WebKitGTK, WebView2, and WKWebView restrict `RTCPeerConnection` and `navigator.clipboard` to Secure Contexts), the client automatically exposes a local `127.0.0.1` loopback bridge so signaling and clipboard APIs work seamlessly while WebRTC media flows peer-to-peer over LAN UDP.
+  - **Windows WebView2:** Uses an isolated `viewer-profile` data directory with `--autoplay-policy=no-user-gesture-required`, `--enable-features=PlatformHEVCDecoderSupport`, and disabled browser accelerator keys (`F5`, `F12`, `Ctrl+F`, etc.) so keys aren't hijacked during gaming/remote sessions.
+  - **Linux Chrome/Chromium:** The WebKitGTK packages of Ubuntu and Debian are built without WebRTC, so the remote screen opens in an address-bar-free window of the installed Chrome, Chromium, Brave, Edge, or Vivaldi. Each host has its own browser profile, separate from your normal one, so its login is remembered. Closing the launcher during a session only hides it.
+  - **Cross-Platform `http://` Loopback Bridge:** For plain `http://` LAN hosts (where browsers restrict APIs such as `navigator.clipboard` to Secure Contexts), the client automatically exposes a local `127.0.0.1` loopback bridge so signaling and clipboard APIs work seamlessly while WebRTC media flows peer-to-peer over LAN UDP.
   - **Direct OS Clipboard & File Sharing:** Automatically bridges `navigator.clipboard` (both plain text and PNG images) directly to the host OS clipboard in Rust (no browser permission prompts or modal drawers), supports native drag-and-drop onto TailRemote's 3-zone drop overlay, includes a HUD **Share File** picker for fullscreen sessions, and saves remote downloads directly to your Downloads folder (`on_download`) with toast feedback.
   - **Optional Local Cursor Visibility:** Per-host **Always show local OS mouse cursor** setting (plus a live **Cursor: On/Off** HUD toggle) keeps the native OS pointer visible when the remote stream hides the local cursor.
-  - **Permissions:** Automatically grants `Autoplay`, `PointerLock`, `ClipboardRead`, `AutomaticDownloads`, `FileSystemAccess`, `Camera`, `Microphone`, `DisplayCapture`, `MediaKeySystemAccess`, `WindowManagement`, and `Notifications`.
+  - **Permissions (Windows & macOS):** Automatically grants `Autoplay`, `PointerLock`, `ClipboardRead`, `AutomaticDownloads`, `FileSystemAccess`, `DisplayCapture`, `MediaKeySystemAccess`, `WindowManagement`, and `Notifications`. `Camera` and `Microphone` are always denied. On Linux only clipboard access is granted and everything else is denied.
 - **Game-Friendly Controls:**
   - `ESC` and `F11` pass straight through to the remote desktop / game.
   - `Ctrl+Shift+F`: Toggle fullscreen.
   - `Ctrl+Shift+D`: Disconnect and return to the launcher.
-  - Moving the mouse to the **top-right corner** reveals a non-intrusive floating pill (`Share File`, `Cursor`, `Fullscreen`, `Disconnect`, positioned away from TailRemote's top-center grab handle).
+  - **Movable session menu** (`Share File`, `Cursor`, `Fullscreen`, `Disconnect`): a small grip on the window edge appears when the mouse comes near. Click it to open the menu, or drag it to any edge; the position is remembered. It stays clear of TailRemote's own top-center toolbar.
+  - `Ctrl+Shift+M`: Show or hide the session menu.
 
 ---
 
@@ -55,12 +59,15 @@ Video and audio streaming run through TailRemote's native WebRTC / HEVC web inte
   ```
 
 #### Linux (Ubuntu / Debian)
-Build dependencies and WebKitGTK GStreamer WebRTC/codec plugins:
+To run: **Google Chrome** or **Chromium** (or Brave, Edge, Vivaldi) for the remote screen.
+
+To build:
 ```bash
 sudo apt update
 sudo apt install -y \
   libwebkit2gtk-4.1-dev \
   libgtk-3-dev \
+  libssl-dev \
   build-essential \
   curl \
   wget \
@@ -69,10 +76,7 @@ sudo apt install -y \
   libssl-dev \
   libayatana-appindicator3-dev \
   librsvg2-dev \
-  patchelf \
-  gstreamer1.0-plugins-bad \
-  gstreamer1.0-nice \
-  gstreamer1.0-libav
+  patchelf
 ```
 
 ---
@@ -95,8 +99,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client.exe`
-- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.2.2_x64-setup.exe`
-- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.2.2_x64_en-US.msi`
+- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.3.1_x64-setup.exe`
+- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.3.1_x64_en-US.msi`
 
 ### macOS (`.dmg` & `.app`)
 ```bash
@@ -105,7 +109,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run tauri build -- --target universal-apple-darwin
 ```
 Outputs:
-- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.2.2_universal.dmg`
+- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.3.1_universal.dmg`
 
 ### Linux (`.AppImage` & `.deb`)
 ```bash
@@ -114,8 +118,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client`
-- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.2.2_amd64.AppImage`
-- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.2.2_amd64.deb`
+- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.3.1_amd64.AppImage`
+- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.3.1_amd64.deb`
 
 ---
 
@@ -152,9 +156,11 @@ If a release was built without a code signing certificate, Windows SmartScreen m
 
 ---
 
-## Self-Signed TLS Notes (macOS & Linux)
+## HTTPS Certificates
 
-On Windows, WebView2 automatically accepts self-signed certificates inside the isolated `viewer-profile` session (`--ignore-certificate-errors`).
+Tailscale HTTPS (`tailscale serve`) uses a publicly trusted certificate and needs no setup.
+
+On Windows and Linux, a certificate the system does not trust (self-signed, or from your own proxy) is remembered on the first connection. If the host later presents a different one, the app warns you and connects only after you approve it. A host that once had a trusted certificate triggers the same warning if it switches to an untrusted one. The remembered keys are in `host-keys.json` in the app data directory.
 
 On macOS (`WKWebView`), if you use self-signed HTTPS instead of Tailscale HTTPS (`tailscale cert`) or Direct Network HTTP:
 - Import the host certificate into **Keychain Access → System** and set it to **Always Trust**.
@@ -182,13 +188,15 @@ tailremote-client/
     ├── capabilities/
     │   └── default.json
     └── src/
-        ├── clipboard.rs # Cross-platform native OS clipboard buffer (Linux/Windows/macOS)
+        ├── certs.rs    # Remembers and checks certificates of https hosts (Windows/Linux)
+        ├── clipboard.rs # Cross-platform native OS clipboard buffer (Windows/macOS)
         ├── discovery.rs # mDNS (_tailremote._tcp), LAN probe, and Tailscale host discovery
         ├── lib.rs       # Tauri builder, plugins, and command registration
+        ├── linux_viewer.rs # Linux viewer: Chrome/Chromium window driven over a private pipe
         ├── main.rs      # Desktop entrypoint
         ├── models.rs    # HostConfig (with URL/path parsing) & HostStatus
         ├── network.rs   # Async TCP check and Wake-on-LAN Magic Packet
-        ├── session.rs   # Viewer window, WebView2/WebKitGTK setup, clipboard RPC & shortcuts
+        ├── session.rs   # Viewer window, WebView2/WKWebView setup, clipboard RPC & shortcuts
         ├── storage.rs   # Persistent app_data_dir/hosts.json storage
         └── updater.rs   # GitHub Releases update checker and self-update installer
 ```

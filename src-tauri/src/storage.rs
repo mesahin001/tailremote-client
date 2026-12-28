@@ -1,10 +1,69 @@
 use std::fs;
 use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::models::HostConfig;
 
 const HOSTS_FILE_NAME: &str = "hosts.json";
+const MENU_POSITION_FILE_NAME: &str = "viewer-menu.json";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MenuEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Where the movable viewer menu is docked: a window edge and a 0..1 position along it.
+/// Stored here because the loopback port, and with it the page's localStorage, changes
+/// on every connection.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MenuPosition {
+    pub edge: MenuEdge,
+    pub pos: f64,
+}
+
+impl Default for MenuPosition {
+    fn default() -> Self {
+        Self {
+            edge: MenuEdge::Left,
+            pos: 0.5,
+        }
+    }
+}
+
+fn menu_position_path(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join(MENU_POSITION_FILE_NAME))
+        .map_err(|e| format!("Uygulama veri klasörü alınamadı: {e}"))
+}
+
+/// Falls back to the default position when nothing valid has been saved yet.
+pub fn load_menu_position(app: &AppHandle) -> MenuPosition {
+    menu_position_path(app)
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<MenuPosition>(&raw).ok())
+        .filter(|p| (0.0..=1.0).contains(&p.pos))
+        .unwrap_or_default()
+}
+
+pub fn save_menu_position(app: &AppHandle, position: MenuPosition) -> Result<(), String> {
+    if !(0.0..=1.0).contains(&position.pos) {
+        return Err("Geçersiz menü konumu.".to_string());
+    }
+    let path = menu_position_path(app)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let raw = serde_json::to_string(&position).map_err(|e| e.to_string())?;
+    fs::write(path, raw).map_err(|e| e.to_string())
+}
 
 fn hosts_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app

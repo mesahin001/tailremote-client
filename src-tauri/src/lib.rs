@@ -1,5 +1,11 @@
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod certs;
+// The Linux viewer uses the browser's own clipboard.
+#[cfg(not(target_os = "linux"))]
 mod clipboard;
 mod discovery;
+#[cfg(target_os = "linux")]
+mod linux_viewer;
 mod models;
 mod network;
 mod session;
@@ -13,6 +19,11 @@ pub fn run() {
     let mut builder = tauri::Builder::default()
         .manage(SessionState::default())
         .on_window_event(session::handle_window_event);
+
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.manage(linux_viewer::LinuxViewers::default());
+    }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {

@@ -26,6 +26,7 @@ const I18N = {
     addDevice: "Add Host",
     shortcutFullscreen: "Toggle fullscreen",
     shortcutDisconnect: "Disconnect & return to launcher",
+    shortcutMenu: "Show/hide session menu",
     shortcutPassthrough: "Passed directly to game / remote host",
     savedCount: (n: number) => `${n} saved ${n === 1 ? "host" : "hosts"}`,
     onlineMs: (ms: number) => `Online · ${ms} ms`,
@@ -82,13 +83,19 @@ const I18N = {
       `Are you sure you want to delete "${name}" (${ep})?`,
     deleteCancel: "Keep",
     deleteConfirm: "Delete",
-    discoveredTitle: "Active Hosts on Network",
+    certModalTitle: "Host Certificate Changed",
+    certModalMsg: (name: string, ep: string) =>
+      `"${name}" (${ep}) no longer identifies itself with the certificate seen before. This is normal if you reinstalled the host or replaced its certificate. Otherwise someone may be intercepting the connection.`,
+    certModalKey: "New key (SHA-256):",
+    certCancel: "Don't Connect",
+    certConfirm: "Trust & Connect",
+    discoveredTitle: "New Hosts on Network",
     discoveredSubtitle: "Auto-discovered via mDNS (_tailremote._tcp), LAN & Tailscale",
     discoveredScanning: "Scanning network...",
     discoveredEmpty: "No active TailRemote hosts found on your LAN or Tailscale yet.",
+    discoveredAllSaved: "No new hosts. Every host found on the network is already saved.",
     discoverAction: "Scan Network",
     discoveredSave: "Save Host",
-    discoveredSaved: "Saved",
     discoveredSourceMdns: "LAN · mDNS",
     discoveredSourceLan: "LAN",
     discoveredSourceTailscale: "Tailscale",
@@ -101,6 +108,8 @@ const I18N = {
     updateManualMeta: "Download the latest release from GitHub Releases.",
     updateNow: "Update Now",
     updatingNow: "Updating...",
+    toastAutoUpdating: (v: string) => `Installing v${v}. The app will restart by itself.`,
+    toastUpdateDeferred: "Update postponed: a remote session is open.",
     openReleasePage: "Release Page",
     toastUpToDate: (cur: string) => `You are on the latest version (v${cur}).`,
     errUpdateCheck: (e: string) => `Update check failed: ${e}`,
@@ -112,6 +121,7 @@ const I18N = {
     addDevice: "Cihaz Ekle",
     shortcutFullscreen: "Tam ekranı aç/kapat",
     shortcutDisconnect: "Bağlantıyı kapat ve launcher'a dön",
+    shortcutMenu: "Oturum menüsünü aç/kapat",
     shortcutPassthrough: "Doğrudan oyuna / uzak masaüstüne iletilir",
     savedCount: (n: number) => `${n} kayıtlı cihaz`,
     onlineMs: (ms: number) => `Çevrimiçi · ${ms} ms`,
@@ -168,13 +178,19 @@ const I18N = {
       `"${name}" (${ep}) kaydını silmek istediğinize emin misiniz?`,
     deleteCancel: "Vazgeç",
     deleteConfirm: "Sil",
-    discoveredTitle: "Ağdaki Aktif Cihazlar",
+    certModalTitle: "Cihazın Sertifikası Değişti",
+    certModalMsg: (name: string, ep: string) =>
+      `"${name}" (${ep}) kendini daha önce görülen sertifikayla tanıtmıyor. Cihazı yeniden kurduysanız veya sertifikasını değiştirdiyseniz bu normaldir. Aksi halde biri bağlantının arasına girmiş olabilir.`,
+    certModalKey: "Yeni anahtar (SHA-256):",
+    certCancel: "Bağlanma",
+    certConfirm: "Güven ve Bağlan",
+    discoveredTitle: "Ağdaki Yeni Cihazlar",
     discoveredSubtitle: "mDNS (_tailremote._tcp), yerel ağ ve Tailscale üzerinden otomatik bulunur",
     discoveredScanning: "Ağ taranıyor...",
     discoveredEmpty: "Yerel ağda veya Tailscale üzerinde çalışan TailRemote cihazı bulunamadı.",
+    discoveredAllSaved: "Yeni cihaz yok. Ağda bulunan cihazların hepsi zaten kayıtlı.",
     discoverAction: "Ağı Tara",
     discoveredSave: "Kaydet",
-    discoveredSaved: "Kayıtlı",
     discoveredSourceMdns: "LAN · mDNS",
     discoveredSourceLan: "LAN",
     discoveredSourceTailscale: "Tailscale",
@@ -185,8 +201,10 @@ const I18N = {
     updateAvailableTitle: (cur: string, next: string) => `Yeni sürüm mevcut: v${cur} → v${next}`,
     updateReadyMeta: (name: string, mb: string) => `Paket: ${name}${mb ? ` (${mb})` : ""}`,
     updateManualMeta: "En son sürümü GitHub Releases üzerinden indirebilirsiniz.",
-    updateNow: "Otomatik Güncelle",
+    updateNow: "Şimdi Güncelle",
     updatingNow: "Güncelleniyor...",
+    toastAutoUpdating: (v: string) => `v${v} kuruluyor. Uygulama kendiliğinden yeniden açılacak.`,
+    toastUpdateDeferred: "Güncelleme ertelendi: açık bir uzak oturum var.",
     openReleasePage: "Sürüm Sayfası",
     toastUpToDate: (cur: string) => `Uygulama güncel (v${cur}).`,
     errUpdateCheck: (e: string) => `Güncelleme kontrolü başarısız: ${e}`,
@@ -208,6 +226,9 @@ let discoveredConnectingKey: string | null = null;
 let updateInfo: UpdateInfo | null = null;
 let checkingUpdate = false;
 let installingUpdate = false;
+const AUTO_UPDATE_KEY = "tailremote_auto_update_tried";
+const RESCAN_INTERVAL_MS = 2 * 60 * 1000;
+const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 let updateBannerDismissed = false;
 const runtimeMap = new Map<string, HostRuntimeState>();
 let toasts: ToastItem[] = [];
@@ -215,6 +236,7 @@ let toastSeq = 0;
 
 let editingHostId: string | null = null;
 let deletingHostId: string | null = null;
+let certWarning: { host: HostConfig; key: string } | null = null;
 let modalError: string | null = null;
 let formModalOpen = false;
 
@@ -302,11 +324,10 @@ function discoveredKey(d: DiscoveredHost): string {
 }
 
 function isDiscoveredSaved(d: DiscoveredHost): boolean {
-  const targetHost = d.host.trim().toLowerCase();
-  const targetHostname = d.hostname?.trim().toLowerCase() ?? null;
+  // The port is ignored on purpose: one machine can answer on both 7443 and 7444.
   return hosts.some((h) => {
-    const savedHost = h.host.trim().toLowerCase();
-    return h.port === d.port && (savedHost === targetHost || (targetHostname !== null && savedHost === targetHostname));
+    const saved = h.host.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    return d.aliases.includes(saved);
   });
 }
 
@@ -324,20 +345,21 @@ function discoveredToHostConfig(d: DiscoveredHost): HostConfig {
   };
 }
 
-async function runDiscovery(): Promise<void> {
+async function runDiscovery(background = false): Promise<void> {
   if (discovering) return;
   discovering = true;
-  render();
+  if (!background) render();
 
   try {
     discoveredHosts = await discoverHosts();
     discoveryDone = true;
   } catch (err) {
     discoveryDone = true;
-    showToast(t().errDiscover(String(err)), "error");
+    if (!background) showToast(t().errDiscover(String(err)), "error");
   } finally {
     discovering = false;
-    render();
+    // Re-rendering would wipe a half-filled host form; closing the form renders anyway.
+    if (!background || !formModalOpen) render();
   }
 }
 
@@ -348,7 +370,7 @@ async function handleConnectDiscovered(d: DiscoveredHost): Promise<void> {
   render();
 
   try {
-    await openRemoteSession(discoveredToHostConfig(d));
+    await openSession(discoveredToHostConfig(d));
   } catch (err) {
     showToast(t().errConnect(String(err)), "error");
   } finally {
@@ -400,20 +422,21 @@ async function runUpdateCheck(silent: boolean): Promise<void> {
     }
   } finally {
     checkingUpdate = false;
-    render();
+    if (!silent || !formModalOpen) render();
   }
 }
 
 async function handleInstallUpdate(): Promise<void> {
-  if (!updateInfo || !updateInfo.download_url || !updateInfo.asset_name || installingUpdate) {
-    return;
-  }
+  if (!updateInfo?.asset_name || installingUpdate) return;
   installingUpdate = true;
   render();
 
   try {
-    const outcome = await installUpdate(updateInfo.download_url, updateInfo.asset_name);
-    showToast(outcome.message, "success");
+    const outcome = await installUpdate();
+    if (outcome.action === "deferred") {
+      localStorage.removeItem(AUTO_UPDATE_KEY);
+      showToast(t().toastUpdateDeferred, "info");
+    }
   } catch (err) {
     showToast(t().errUpdateInstall(String(err)), "error");
   } finally {
@@ -422,14 +445,36 @@ async function handleInstallUpdate(): Promise<void> {
   }
 }
 
-async function handleConnect(host: HostConfig): Promise<void> {
+/** Installs a found update without a click. Each version is tried only once, so a failing
+ * update cannot restart the app in a loop; the banner button stays for a manual retry. */
+async function autoInstallUpdate(): Promise<void> {
+  if (!updateInfo?.update_available || !updateInfo.auto_install || formModalOpen) return;
+  if (localStorage.getItem(AUTO_UPDATE_KEY) === updateInfo.latest_version) return;
+  localStorage.setItem(AUTO_UPDATE_KEY, updateInfo.latest_version);
+  showToast(t().toastAutoUpdating(updateInfo.latest_version), "info");
+  await handleInstallUpdate();
+}
+
+async function checkAndAutoUpdate(): Promise<void> {
+  await runUpdateCheck(true);
+  await autoInstallUpdate();
+}
+
+async function openSession(host: HostConfig, trustKey: string | null = null): Promise<void> {
+  const outcome = await openRemoteSession(host, trustKey);
+  if (outcome.status === "certificate_changed") {
+    certWarning = { host, key: outcome.key };
+  }
+}
+
+async function handleConnect(host: HostConfig, trustKey: string | null = null): Promise<void> {
   const state = getRuntime(host.id);
   if (state.connecting) return;
   state.connecting = true;
   render();
 
   try {
-    await openRemoteSession(host);
+    await openSession(host, trustKey);
   } catch (err) {
     showToast(t().errConnect(String(err)), "error");
   } finally {
@@ -644,6 +689,7 @@ function buildShortcutBar(): HTMLElement {
   const shortcuts: Array<[string, string]> = [
     ["Ctrl+Shift+F", tr.shortcutFullscreen],
     ["Ctrl+Shift+D", tr.shortcutDisconnect],
+    ["Ctrl+Shift+M", tr.shortcutMenu],
     ["ESC / F11", tr.shortcutPassthrough],
   ];
 
@@ -1023,6 +1069,57 @@ function buildFormModal(): HTMLElement | null {
   return backdrop;
 }
 
+function buildCertModal(): HTMLElement | null {
+  if (!certWarning) return null;
+  const { host, key } = certWarning;
+  const tr = t();
+  const close = () => {
+    certWarning = null;
+    render();
+  };
+
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+
+  const modal = document.createElement("div");
+  modal.className = "modal modal-message";
+
+  const title = document.createElement("h2");
+  title.className = "modal-title";
+  title.textContent = tr.certModalTitle;
+
+  const msg = document.createElement("p");
+  msg.textContent = tr.certModalMsg(host.name, `${host.host}:${host.port}`);
+
+  const keyLine = document.createElement("p");
+  const code = document.createElement("code");
+  code.textContent = key;
+  keyLine.append(tr.certModalKey, document.createElement("br"), code);
+
+  const footer = document.createElement("div");
+  footer.className = "modal-footer";
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.className = "btn btn-primary";
+  cancelBtn.type = "button";
+  cancelBtn.textContent = tr.certCancel;
+  cancelBtn.addEventListener("click", close);
+
+  const confirmBtn = document.createElement("button");
+  confirmBtn.className = "btn btn-danger";
+  confirmBtn.type = "button";
+  confirmBtn.textContent = tr.certConfirm;
+  confirmBtn.addEventListener("click", () => {
+    close();
+    void handleConnect(host, key);
+  });
+
+  footer.append(cancelBtn, confirmBtn);
+  modal.append(title, msg, keyLine, footer);
+  backdrop.appendChild(modal);
+  return backdrop;
+}
+
 function buildDeleteModal(): HTMLElement | null {
   if (!deletingHostId) return null;
   const target = hosts.find((h) => h.id === deletingHostId);
@@ -1098,6 +1195,7 @@ function renderToasts(): void {
 
 function buildDiscoveredSection(): HTMLElement {
   const tr = t();
+  const newHosts = discoveredHosts.filter((d) => !isDiscoveredSaved(d));
   const section = document.createElement("section");
   section.className = "discovered-section";
 
@@ -1129,7 +1227,7 @@ function buildDiscoveredSection(): HTMLElement {
   header.append(titleWrap, scanBtn);
   section.appendChild(header);
 
-  if (discovering && discoveredHosts.length === 0) {
+  if (discovering && newHosts.length === 0) {
     const info = document.createElement("div");
     info.className = "discovered-empty";
     info.textContent = tr.discoveredScanning;
@@ -1137,19 +1235,20 @@ function buildDiscoveredSection(): HTMLElement {
     return section;
   }
 
-  if (discoveredHosts.length === 0 && discoveryDone) {
+  if (newHosts.length === 0 && discoveryDone) {
     const empty = document.createElement("div");
     empty.className = "discovered-empty";
-    empty.textContent = tr.discoveredEmpty;
+    empty.textContent =
+      discoveredHosts.length > 0 ? tr.discoveredAllSaved : tr.discoveredEmpty;
     section.appendChild(empty);
     return section;
   }
 
-  if (discoveredHosts.length > 0) {
+  if (newHosts.length > 0) {
     const grid = document.createElement("div");
     grid.className = "discovered-grid";
 
-    for (const item of discoveredHosts) {
+    for (const item of newHosts) {
       const card = document.createElement("article");
       card.className = "discovered-card";
 
@@ -1208,12 +1307,10 @@ function buildDiscoveredSection(): HTMLElement {
         void handleConnectDiscovered(item);
       });
 
-      const saved = isDiscoveredSaved(item);
       const saveBtn = document.createElement("button");
       saveBtn.className = "btn btn-secondary";
       saveBtn.type = "button";
-      saveBtn.disabled = saved;
-      saveBtn.textContent = saved ? tr.discoveredSaved : tr.discoveredSave;
+      saveBtn.textContent = tr.discoveredSave;
       saveBtn.addEventListener("click", () => {
         void handleSaveDiscovered(item);
       });
@@ -1262,7 +1359,7 @@ function buildUpdateBanner(): HTMLElement | null {
   const actions = document.createElement("div");
   actions.className = "update-actions";
 
-  if (updateInfo.download_url && updateInfo.asset_name) {
+  if (updateInfo.asset_name) {
     const installBtn = document.createElement("button");
     installBtn.className = "btn btn-primary";
     installBtn.type = "button";
@@ -1325,6 +1422,9 @@ function render(): void {
   const deleteModal = buildDeleteModal();
   if (deleteModal) shell.appendChild(deleteModal);
 
+  const certModal = buildCertModal();
+  if (certModal) shell.appendChild(certModal);
+
   appRoot.replaceChildren(shell);
   renderToasts();
 }
@@ -1348,7 +1448,11 @@ async function bootstrap(): Promise<void> {
       void Promise.all(hosts.map((h) => refreshHostStatus(h)));
     }
     void runDiscovery();
-    void runUpdateCheck(true);
+    void checkAndAutoUpdate();
+    window.setInterval(() => {
+      if (document.visibilityState === "visible") void runDiscovery(true);
+    }, RESCAN_INTERVAL_MS);
+    window.setInterval(() => void checkAndAutoUpdate(), UPDATE_INTERVAL_MS);
   } catch (err) {
     showToast(t().errLoad(String(err)), "error");
   }

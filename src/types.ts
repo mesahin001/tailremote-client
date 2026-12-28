@@ -27,6 +27,7 @@ export interface DiscoveredHost {
   path: string | null;
   source: string;
   latency_ms: number | null;
+  aliases: string[];
 }
 
 export interface UpdateInfo {
@@ -37,14 +38,16 @@ export interface UpdateInfo {
   release_notes: string | null;
   asset_name: string | null;
   asset_size: number | null;
-  download_url: string | null;
+  auto_install: boolean;
 }
 
 export interface InstallOutcome {
-  action: string;
-  message: string;
-  file_path: string | null;
+  action: "restarting" | "deferred";
 }
+
+export type OpenOutcome =
+  | { status: "opened" }
+  | { status: "certificate_changed"; key: string };
 
 export type CheckState = "idle" | "checking" | "online" | "offline";
 

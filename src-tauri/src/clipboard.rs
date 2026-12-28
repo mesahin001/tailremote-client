@@ -88,70 +88,6 @@ pub async fn write_clipboard(
     platform::write_clipboard(app, text, png_bytes).await
 }
 
-#[cfg(target_os = "linux")]
-mod platform {
-    use super::{base64_encode, ClipboardData};
-    use gtk::gdk_pixbuf::prelude::PixbufLoaderExt;
-    use gtk::gdk_pixbuf::PixbufLoader;
-    use tauri::AppHandle;
-    use tokio::sync::oneshot;
-
-    pub async fn read_clipboard(app: &AppHandle) -> Result<ClipboardData, String> {
-        let (tx, rx) = oneshot::channel();
-        app.run_on_main_thread(move || {
-            let cb = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
-            let text = cb
-                .wait_for_text()
-                .map(|s| s.to_string())
-                .filter(|s| !s.is_empty());
-            let png_base64 = cb.wait_for_image().and_then(|pixbuf| {
-                pixbuf
-                    .save_to_bufferv("png", &[])
-                    .ok()
-                    .map(|bytes| base64_encode(&bytes))
-            });
-            let _ = tx.send(ClipboardData { text, png_base64 });
-        })
-        .map_err(|e| format!("Ana iş parçacığına erişilemedi: {e}"))?;
-
-        rx.await.map_err(|e| format!("Pano okunamadı: {e}"))
-    }
-
-    pub async fn write_clipboard(
-        app: &AppHandle,
-        text: Option<String>,
-        png_bytes: Option<Vec<u8>>,
-    ) -> Result<(), String> {
-        let (tx, rx) = oneshot::channel();
-        app.run_on_main_thread(move || {
-            let cb = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
-            let mut result = Ok(());
-
-            if let Some(bytes) = png_bytes {
-                match PixbufLoader::with_type("png") {
-                    Ok(loader) => {
-                        if let Err(e) = loader.write(&bytes).and_then(|_| loader.close()) {
-                            result = Err(format!("PNG görsel çözülemedi: {e}"));
-                        } else if let Some(pixbuf) = loader.pixbuf() {
-                            cb.set_image(&pixbuf);
-                            cb.store();
-                        }
-                    }
-                    Err(e) => result = Err(format!("PixbufLoader başlatılamadı: {e}")),
-                }
-            } else if let Some(t) = text {
-                cb.set_text(&t);
-                cb.store();
-            }
-
-            let _ = tx.send(result);
-        })
-        .map_err(|e| format!("Ana iş parçacığına erişilemedi: {e}"))?;
-
-        rx.await.map_err(|e| format!("Pano yazılamadı: {e}"))?
-    }
-}
-
 #[cfg(target_os = "windows")]
 mod platform {
     use super::{base64_encode, ClipboardData};
@@ -413,7 +349,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     use super::ClipboardData;
     use tauri::AppHandle;

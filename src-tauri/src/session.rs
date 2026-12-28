@@ -1,32 +1,33 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+#[cfg(not(target_os = "linux"))]
 use tauri::webview::{DownloadEvent, PermissionKind, PermissionResponse};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent};
+#[cfg(not(target_os = "linux"))]
+use tauri::{WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewWindow, Window, WindowEvent};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutEvent, ShortcutState};
 #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux")))]
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
-#[cfg(target_os = "linux")]
-use gtk::prelude::WidgetExt;
-#[cfg(target_os = "linux")]
-use webkit2gtk::{SettingsExt, WebViewExt, WebsiteDataManagerExt};
-
+#[cfg(not(target_os = "linux"))]
 use crate::clipboard::{self, ClipboardData};
 use crate::models::HostConfig;
 use crate::network::check_tcp_reachable;
+use crate::storage;
 
 const VIEWER_LABEL_PREFIX: &str = "viewer-";
+#[cfg(not(target_os = "linux"))]
 const ACTION_HOST: &str = "tailremote-action.invalid";
 const PREFLIGHT_TIMEOUT_MS: u64 = 1800;
 
 #[cfg(target_os = "windows")]
-const VIEWER_WEBVIEW2_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --ignore-certificate-errors --autoplay-policy=no-user-gesture-required --enable-features=PlatformHEVCDecoderSupport";
+const VIEWER_WEBVIEW2_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --enable-features=PlatformHEVCDecoderSupport";
 
-/// Injected into every viewer window so `Ctrl+Shift+F`, `Ctrl+Shift+D`, a sleek top-right
-/// hover pill (share file, cursor visibility, fullscreen, disconnect), and a direct
+/// Injected into every viewer window so `Ctrl+Shift+F`, `Ctrl+Shift+D`, `Ctrl+Shift+M`, a movable
+/// edge menu (share file, cursor visibility, fullscreen, disconnect), and a direct
 /// native OS clipboard buffer bridge (text + PNG image sync via `navigator.clipboard`)
 /// work seamlessly across all platforms without permission prompts or modal drawers.
 const VIEWER_INIT_SCRIPT: &str = r###"
@@ -35,6 +36,10 @@ const VIEWER_INIT_SCRIPT: &str = r###"
   window.__tailremoteInit = true;
 
   let showCursor = __TAILREMOTE_INITIAL_SHOW_CURSOR__;
+  const MENU_POSITION = __TAILREMOTE_MENU_POSITION__;
+  // Set only on Linux, where the page runs in a Chrome window and talks to the app through a
+  // DevTools binding. Chrome's own clipboard works there and is left alone.
+  const NATIVE_HOST = typeof window.__tailremoteHost === 'function' ? window.__tailremoteHost : null;
   const RPC_SECRET = __TAILREMOTE_RPC_SECRET__;
   const RPC_CB_NAME = __TAILREMOTE_RPC_CB__;
   const isTr = (navigator.language || '').toLowerCase().startsWith('tr');
@@ -117,6 +122,10 @@ const VIEWER_INIT_SCRIPT: &str = r###"
   });
 
   function rpcCall(op, payloadObj, expectResult) {
+    if (NATIVE_HOST) {
+      NATIVE_HOST(JSON.stringify({ op, payload: payloadObj ?? null }));
+      return Promise.resolve(null);
+    }
     const reqId = ++seqCounter;
     const rawJson = payloadObj === null || payloadObj === undefined ? '' : JSON.stringify(payloadObj);
     const b64 = rawJson ? toBase64Utf8(rawJson) : '';
@@ -278,8 +287,8 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     },
   };
 
-  let patched = false;
-  if (nativeClipboard) {
+  let patched = Boolean(NATIVE_HOST);
+  if (nativeClipboard && !patched) {
     try {
       Object.defineProperties(nativeClipboard, {
         readText: { value: bridgedClipboard.readText, configurable: true },
@@ -299,7 +308,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     } catch {}
   }
 
-  if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+  if (!NATIVE_HOST && navigator.permissions && typeof navigator.permissions.query === 'function') {
     const origPermQuery = navigator.permissions.query.bind(navigator.permissions);
     try {
       navigator.permissions.query = (desc) => {
@@ -323,9 +332,15 @@ const VIEWER_INIT_SCRIPT: &str = r###"
         e.preventDefault();
         e.stopPropagation();
         triggerAction('disconnect');
+      } else if (k === 'm') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat && toggleMenuFn) toggleMenuFn();
       }
     }
   }, true);
+
+  let toggleMenuFn = null;
 
   let hudToastFn = null;
   window.__tailremoteNotifyDownload = (fileName, success) => {
@@ -677,31 +692,46 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     if (document.getElementById('tailremote-hud-host')) return;
     const host = document.createElement('div');
     host.id = 'tailremote-hud-host';
-    // Keep pointer-events disabled on wrapper so TailRemote's top-center controls never get blocked.
+    // The wrapper covers the window but ignores the pointer, so only the visible grip and the
+    // open menu can ever take a click away from the remote screen.
     host.style.cssText =
-      'position:fixed;top:0;right:16px;z-index:2147483647;pointer-events:none;cursor:auto !important;display:flex;flex-direction:column;align-items:flex-end;gap:8px;';
+      'position:fixed;inset:0;z-index:2147483647;pointer-events:none;cursor:auto !important;';
 
     const shadow = host.attachShadow({ mode: 'closed' });
+
+    const grip = document.createElement('div');
+    grip.title = isTr
+      ? 'Tıkla: menü · Sürükle: taşı (Ctrl+Shift+M)'
+      : 'Click: menu · Drag: move (Ctrl+Shift+M)';
+    grip.style.cssText = [
+      'position:absolute',
+      'box-sizing:border-box',
+      'background:rgba(9,13,22,0.85)',
+      'border:1px solid rgba(148,163,184,0.55)',
+      'box-shadow:0 2px 10px rgba(0,0,0,0.45)',
+      'opacity:0',
+      'pointer-events:none',
+      'touch-action:none',
+      'cursor:grab',
+      'transition:opacity 0.16s ease',
+    ].join(';');
+
     const bar = document.createElement('div');
     bar.style.cssText = [
-      'display:flex',
-      'align-items:center',
+      'position:absolute',
+      'display:none',
+      'align-items:stretch',
       'gap:6px',
-      'padding:6px 9px',
-      'border-radius:0 0 10px 10px',
+      'padding:7px',
+      'border-radius:10px',
       'background:rgba(9,13,22,0.92)',
       'border:1px solid rgba(148,163,184,0.28)',
-      'border-top:none',
       'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
       'font-size:12px',
       'color:#f1f5f9',
       'box-shadow:0 8px 24px rgba(0,0,0,0.45)',
-      'transform:translateY(-110%)',
-      'opacity:0',
-      'visibility:hidden',
-      'pointer-events:none',
+      'pointer-events:auto',
       'cursor:default',
-      'transition:transform 0.16s ease,opacity 0.16s ease',
     ].join(';');
 
     function mkBtn(text, bg, titleText) {
@@ -782,6 +812,10 @@ const VIEWER_INIT_SCRIPT: &str = r###"
 
     const toastEl = document.createElement('div');
     toastEl.style.cssText = [
+      'position:absolute',
+      'left:50%',
+      'bottom:28px',
+      'transform:translateX(-50%)',
       'display:none',
       'padding:7px 11px',
       'border-radius:8px',
@@ -807,51 +841,176 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     }
     hudToastFn = showToast;
 
-    shadow.append(bar, toastEl, fileInput);
+    shadow.append(grip, bar, toastEl, fileInput);
 
-    let hideTimer = null;
-    let hoveringBar = false;
-    function showBar() {
-      if (hideTimer) clearTimeout(hideTimer);
-      bar.style.visibility = 'visible';
-      bar.style.pointerEvents = 'auto';
-      bar.style.transform = 'translateY(0)';
-      bar.style.opacity = '1';
-    }
-    function scheduleHide() {
-      if (hoveringBar) return;
-      if (hideTimer) clearTimeout(hideTimer);
-      hideTimer = setTimeout(() => {
-        if (hoveringBar) return;
-        bar.style.transform = 'translateY(-110%)';
-        bar.style.opacity = '0';
-        bar.style.pointerEvents = 'none';
-        setTimeout(() => {
-          if (bar.style.opacity === '0') {
-            bar.style.visibility = 'hidden';
-          }
-        }, 180);
-      }, 450);
+    const GRIP_LONG = 52;
+    const GRIP_THICK = 12;
+    const NEAR_PX = 110;
+    let edge = MENU_POSITION.edge;
+    let pos = MENU_POSITION.pos;
+    let menuOpen = false;
+    let nearGrip = false;
+    let drag = null;
+    let introVisible = true;
+    let closeTimer = null;
+
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(Math.max(lo, hi), v));
+    const isSide = () => edge === 'left' || edge === 'right';
+
+    // TailRemote's own toolbar lives at the top centre; keep our grip out of that area.
+    function avoidTopCentre(x, w) {
+      const keepOut = Math.min(440, w / 2 - GRIP_LONG);
+      if (edge !== 'top' || Math.abs(x - w / 2) >= keepOut) return x;
+      return x < w / 2 ? w / 2 - keepOut : w / 2 + keepOut;
     }
 
-    bar.addEventListener('mouseenter', () => {
-      hoveringBar = true;
-      setCursorOverlayHoveringHud(true);
-      showBar();
+    function gripCentre() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const half = GRIP_LONG / 2;
+      if (isSide()) {
+        return {
+          x: edge === 'left' ? GRIP_THICK / 2 : w - GRIP_THICK / 2,
+          y: clamp(pos * h, half, h - half),
+        };
+      }
+      return {
+        x: clamp(avoidTopCentre(pos * w, w), half, w - half),
+        y: edge === 'top' ? GRIP_THICK / 2 : h - GRIP_THICK / 2,
+      };
+    }
+
+    function syncGrip() {
+      const visible = introVisible || nearGrip || menuOpen || drag !== null;
+      grip.style.opacity = visible ? '0.9' : '0';
+      grip.style.pointerEvents = visible ? 'auto' : 'none';
+    }
+
+    function layout() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const c = gripCentre();
+      const gw = isSide() ? GRIP_THICK : GRIP_LONG;
+      const gh = isSide() ? GRIP_LONG : GRIP_THICK;
+      grip.style.width = gw + 'px';
+      grip.style.height = gh + 'px';
+      grip.style.left = c.x - gw / 2 + 'px';
+      grip.style.top = c.y - gh / 2 + 'px';
+      grip.style.borderRadius = {
+        left: '0 8px 8px 0',
+        right: '8px 0 0 8px',
+        top: '0 0 8px 8px',
+        bottom: '8px 8px 0 0',
+      }[edge];
+
+      bar.style.flexDirection = isSide() ? 'column' : 'row';
+      if (!menuOpen) return;
+      const bw = bar.offsetWidth;
+      const bh = bar.offsetHeight;
+      const gap = GRIP_THICK + 6;
+      const x = isSide() ? (edge === 'left' ? gap : w - gap - bw) : c.x - bw / 2;
+      const y = isSide() ? c.y - bh / 2 : edge === 'top' ? gap : h - gap - bh;
+      bar.style.left = clamp(x, 6, w - bw - 6) + 'px';
+      bar.style.top = clamp(y, 6, h - bh - 6) + 'px';
+    }
+
+    function setMenuOpen(open) {
+      clearTimeout(closeTimer);
+      menuOpen = open;
+      bar.style.display = open ? 'flex' : 'none';
+      if (!open) setCursorOverlayHoveringHud(false);
+      layout();
+      syncGrip();
+    }
+
+    toggleMenuFn = () => {
+      // A captured pointer (games) could never reach the menu.
+      if (!menuOpen && document.pointerLockElement) document.exitPointerLock();
+      setMenuOpen(!menuOpen);
+    };
+
+    // Keep keyboard focus on the remote screen and clicks out of TailRemote's own handlers.
+    for (const el of [grip, bar]) {
+      el.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      });
+      for (const type of ['pointerdown', 'click', 'dblclick', 'contextmenu', 'wheel']) {
+        el.addEventListener(type, (ev) => ev.stopPropagation());
+      }
+      el.addEventListener('mouseenter', () => {
+        clearTimeout(closeTimer);
+        setCursorOverlayHoveringHud(true);
+      });
+      el.addEventListener('mouseleave', () => {
+        setCursorOverlayHoveringHud(false);
+        clearTimeout(closeTimer);
+        if (menuOpen && !drag) closeTimer = setTimeout(() => setMenuOpen(false), 1500);
+      });
+    }
+
+    grip.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      grip.setPointerCapture(ev.pointerId);
+      drag = { x: ev.clientX, y: ev.clientY, moved: false };
     });
-    bar.addEventListener('mouseleave', () => {
-      hoveringBar = false;
-      setCursorOverlayHoveringHud(false);
-      scheduleHide();
+    grip.addEventListener('pointermove', (ev) => {
+      if (!drag) return;
+      if (!drag.moved && Math.hypot(ev.clientX - drag.x, ev.clientY - drag.y) < 5) return;
+      if (!drag.moved) {
+        drag.moved = true;
+        grip.style.cursor = 'grabbing';
+        setMenuOpen(false);
+      }
+      const w = window.innerWidth || 1;
+      const h = window.innerHeight || 1;
+      const x = clamp(ev.clientX, 0, w);
+      const y = clamp(ev.clientY, 0, h);
+      const distance = { left: x, right: w - x, top: y, bottom: h - y };
+      edge = Object.keys(distance).reduce((a, b) => (distance[b] < distance[a] ? b : a));
+      pos = isSide() ? y / h : x / w;
+      layout();
     });
+    const endDrag = (ev) => {
+      if (!drag) return;
+      const moved = drag.moved;
+      drag = null;
+      grip.style.cursor = 'grab';
+      if (moved) {
+        void rpcCall('menu-pos', { edge, pos }, false);
+      } else if (ev.type === 'pointerup') {
+        setMenuOpen(!menuOpen);
+      }
+      syncGrip();
+    };
+    grip.addEventListener('pointerup', endDrag);
+    grip.addEventListener('pointercancel', endDrag);
+
+    window.addEventListener('pointerdown', (ev) => {
+      if (menuOpen && !ev.composedPath().includes(host)) setMenuOpen(false);
+    }, { capture: true, passive: true });
     window.addEventListener('mousemove', (ev) => {
       if (document.pointerLockElement) return;
-      if (ev.clientY <= 10 && ev.clientX >= window.innerWidth - 480) {
-        showBar();
-      } else if (!hoveringBar && bar.style.opacity === '1' && ev.clientY > 56) {
-        scheduleHide();
+      const c = gripCentre();
+      const near = Math.hypot(ev.clientX - c.x, ev.clientY - c.y) <= NEAR_PX;
+      if (near !== nearGrip) {
+        nearGrip = near;
+        syncGrip();
       }
-    }, { passive: true });
+    }, { capture: true, passive: true });
+    window.addEventListener('resize', layout);
+    document.addEventListener('pointerlockchange', () => {
+      nearGrip = false;
+      syncGrip();
+    });
+
+    layout();
+    syncGrip();
+    // Show the grip briefly after connecting so it can be found.
+    setTimeout(() => {
+      introVisible = false;
+      syncGrip();
+    }, 6000);
 
     hudHostEl = host;
     getOverlayMountRoot().appendChild(host);
@@ -866,6 +1025,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
 })();
 "###;
 
+#[cfg(not(target_os = "linux"))]
 #[derive(Default)]
 struct RpcChunkBuffer {
     op: String,
@@ -873,6 +1033,7 @@ struct RpcChunkBuffer {
     parts: Vec<Option<String>>,
 }
 
+#[cfg(not(target_os = "linux"))]
 struct RpcSession {
     secret: String,
     cb_name: String,
@@ -884,6 +1045,7 @@ pub struct SessionState {
     pub active_viewer_label: Mutex<Option<String>>,
     pub last_fullscreen_toggle: Mutex<Option<Instant>>,
     pub loopback_proxies: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
+    #[cfg(not(target_os = "linux"))]
     rpc_sessions: Mutex<HashMap<String, RpcSession>>,
 }
 
@@ -892,7 +1054,7 @@ fn is_loopback_host(host: &str) -> bool {
     trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1"
 }
 
-fn stop_loopback_proxy(app: &AppHandle, label: &str) {
+pub(crate) fn stop_loopback_proxy(app: &AppHandle, label: &str) {
     if let Some(state) = app.try_state::<SessionState>() {
         if let Ok(mut map) = state.loopback_proxies.lock() {
             if let Some(handle) = map.remove(label) {
@@ -1143,6 +1305,14 @@ fn is_viewer_label(label: &str) -> bool {
     label.starts_with(VIEWER_LABEL_PREFIX)
 }
 
+pub fn has_open_viewer(app: &AppHandle) -> bool {
+    #[cfg(target_os = "linux")]
+    if app.state::<crate::linux_viewer::LinuxViewers>().any_open() {
+        return true;
+    }
+    app.webview_windows().keys().any(|label| is_viewer_label(label))
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn shortcut_fullscreen() -> Shortcut {
     Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyF)
@@ -1189,7 +1359,7 @@ fn unregister_viewer_shortcuts(app: &AppHandle) {
     let _ = app;
 }
 
-fn focus_launcher_window(app: &AppHandle) {
+pub(crate) fn focus_launcher_window(app: &AppHandle) {
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.unminimize();
         let _ = main_win.show();
@@ -1264,6 +1434,15 @@ pub fn handle_shortcut_event(app: &AppHandle, shortcut: &Shortcut, event: Shortc
 
 pub fn handle_window_event(window: &Window, event: &WindowEvent) {
     let label = window.label();
+    // The Chrome viewer lives only as long as this process, so closing the launcher during a
+    // session hides it. It comes back when the session ends.
+    #[cfg(target_os = "linux")]
+    if let WindowEvent::CloseRequested { api, .. } = event {
+        if label == "main" && has_open_viewer(window.app_handle()) {
+            api.prevent_close();
+            let _ = window.hide();
+        }
+    }
     if !is_viewer_label(label) {
         return;
     }
@@ -1297,6 +1476,7 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
         }
         WindowEvent::Destroyed => {
             stop_loopback_proxy(app, label);
+            #[cfg(not(target_os = "linux"))]
             if let Some(state) = app.try_state::<SessionState>() {
                 if let Ok(mut map) = state.rpc_sessions.lock() {
                     map.remove(label);
@@ -1330,53 +1510,7 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn escape_html(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-#[cfg(target_os = "linux")]
-fn build_error_page_html(failing_uri: &str, err_msg: &str) -> String {
-    let safe_uri = escape_html(failing_uri);
-    let safe_err = escape_html(err_msg);
-    format!(
-        r#"<!doctype html>
-<html lang="tr">
-<head>
-  <meta charset="utf-8" />
-  <title>Bağlantı Hatası</title>
-  <style>
-    body {{ margin:0; min-height:100vh; display:grid; place-items:center; background:#090d16; color:#f1f5f9; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; padding:24px; }}
-    .card {{ max-width:520px; width:100%; background:#111827; border:1px solid rgba(148,163,184,0.24); border-radius:14px; padding:24px; box-shadow:0 20px 50px rgba(0,0,0,0.5); }}
-    h1 {{ margin:0 0 10px; font-size:1.2rem; color:#fca5a5; }}
-    p {{ margin:0 0 12px; color:#94a3b8; font-size:0.92rem; line-height:1.5; word-break:break-word; }}
-    code {{ display:block; padding:10px 12px; border-radius:8px; background:#0c121e; color:#e2e8f0; font-size:0.84rem; margin-bottom:18px; word-break:break-all; }}
-    .actions {{ display:flex; gap:10px; flex-wrap:wrap; }}
-    a {{ text-decoration:none; padding:9px 14px; border-radius:8px; font-weight:600; font-size:0.88rem; }}
-    .retry {{ background:#0ea5e9; color:#03131e; }}
-    .close {{ background:#dc2626; color:#ffffff; }}
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>TailRemote Sayfası Yüklenemedi</h1>
-    <p>{safe_err}</p>
-    <code>{safe_uri}</code>
-    <div class="actions">
-      <a class="retry" href="{safe_uri}">Tekrar Dene</a>
-      <a class="close" href="https://tailremote-action.invalid/disconnect">Bağlantıyı Kapat ve Geri Dön (Ctrl+Shift+D)</a>
-    </div>
-  </div>
-</body>
-</html>"#
-    )
-}
-
+#[cfg(not(target_os = "linux"))]
 fn send_rpc_reply(
     win: &WebviewWindow,
     cb_name: &str,
@@ -1406,6 +1540,7 @@ fn send_rpc_reply(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn dispatch_rpc_command(
     win: WebviewWindow,
     cb_name: String,
@@ -1436,6 +1571,17 @@ fn dispatch_rpc_command(
                         _ => {}
                     }
                 }
+            }
+        }
+        "menu-pos" => {
+            send_rpc_reply(&win, &cb_name, frame_id, None, None, None);
+            let parsed = decoded.and_then(|bytes| {
+                serde_json::from_slice::<storage::MenuPosition>(&bytes).map_err(|e| e.to_string())
+            });
+            if let Err(err) =
+                parsed.and_then(|pos| storage::save_menu_position(win.app_handle(), pos))
+            {
+                eprintln!("Menü konumu kaydedilemedi: {err}");
             }
         }
         "cb-read" => {
@@ -1499,6 +1645,7 @@ fn dispatch_rpc_command(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn handle_viewer_title_rpc(win: WebviewWindow, title: &str) {
     let app = win.app_handle();
     let label = win.label().to_string();
@@ -1605,11 +1752,29 @@ fn handle_viewer_title_rpc(win: WebviewWindow, title: &str) {
     }
 }
 
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OpenOutcome {
+    Opened,
+    /// The host's certificate differs from the remembered one. Nothing was opened.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    CertificateChanged { key: String },
+}
+
 /// Opens a native remote desktop WebView window for the selected TailRemote host.
+/// `trust_key` is a changed certificate key the user has just accepted.
 #[tauri::command]
-pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(), String> {
+pub async fn open_remote_session(
+    app: AppHandle,
+    host: HostConfig,
+    trust_key: Option<String>,
+) -> Result<OpenOutcome, String> {
     let host = host.normalized()?;
     let target_url = host.build_url()?;
+
+    if crate::updater::is_applying() {
+        return Err("Güncelleme uygulanıyor; uygulama birazdan yeniden açılacak.".to_string());
+    }
 
     // Pre-flight TCP check prevents opening a broken fullscreen window when the host is unreachable.
     let reachability = check_tcp_reachable(&host.host, host.port, PREFLIGHT_TIMEOUT_MS).await;
@@ -1625,12 +1790,26 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
 
     let label = sanitize_viewer_label(&host.id);
 
+    #[cfg(target_os = "linux")]
+    if crate::linux_viewer::focus_existing(&app, &label) {
+        return Ok(OpenOutcome::Opened);
+    }
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
-        return Ok(());
+        return Ok(OpenOutcome::Opened);
     }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let accepted_key = match crate::certs::check(&app, &host, trust_key).await? {
+        crate::certs::CertCheck::Accept(key) => key,
+        crate::certs::CertCheck::Changed(key) => {
+            return Ok(OpenOutcome::CertificateChanged { key })
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let _ = trust_key;
 
     let target_url = if host.protocol == "http" && !is_loopback_host(&host.host) {
         let local_port = start_loopback_proxy(&app, &label, host.socket_addr_string()).await?;
@@ -1644,12 +1823,38 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
         target_url
     };
 
-    let window_title = format!("TailRemote - {}", host.name);
-    let nav_app = app.clone();
-    let nav_label = label.clone();
-
     let rpc_secret = uuid::Uuid::new_v4().simple().to_string();
     let rpc_cb_name = format!("__trRpcCb_{}", &rpc_secret[..12]);
+    let secret_json = serde_json::to_string(&rpc_secret).unwrap_or_else(|_| "\"\"".to_string());
+    let cb_json = serde_json::to_string(&rpc_cb_name).unwrap_or_else(|_| "\"\"".to_string());
+    let menu_json = serde_json::to_string(&storage::load_menu_position(&app))
+        .map_err(|e| format!("Menü konumu hazırlanamadı: {e}"))?;
+    let init_script = VIEWER_INIT_SCRIPT
+        .replace(
+            "__TAILREMOTE_INITIAL_SHOW_CURSOR__",
+            if host.show_cursor { "true" } else { "false" },
+        )
+        .replace("__TAILREMOTE_MENU_POSITION__", &menu_json)
+        .replace("__TAILREMOTE_RPC_SECRET__", &secret_json)
+        .replace("__TAILREMOTE_RPC_CB__", &cb_json);
+
+    #[cfg(target_os = "linux")]
+    {
+        let request = crate::linux_viewer::ViewerRequest {
+            label: label.clone(),
+            url: target_url,
+            init_script,
+            fullscreen: host.start_fullscreen,
+            accepted_key,
+        };
+        crate::linux_viewer::open(app.clone(), request)
+            .await
+            .inspect_err(|_| stop_loopback_proxy(&app, &label))
+            .map(|()| OpenOutcome::Opened)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
     if let Some(state) = app.try_state::<SessionState>() {
         if let Ok(mut map) = state.rpc_sessions.lock() {
             map.insert(
@@ -1662,19 +1867,31 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
             );
         }
     }
+        #[cfg(not(target_os = "windows"))]
+        let accepted_key = None;
+        open_webview_viewer(&app, &host, label, target_url, init_script, accepted_key)
+            .map(|()| OpenOutcome::Opened)
+    }
+}
 
-    let secret_json = serde_json::to_string(&rpc_secret).unwrap_or_else(|_| "\"\"".to_string());
-    let cb_json = serde_json::to_string(&rpc_cb_name).unwrap_or_else(|_| "\"\"".to_string());
-    let init_script = VIEWER_INIT_SCRIPT
-        .replace(
-            "__TAILREMOTE_INITIAL_SHOW_CURSOR__",
-            if host.show_cursor { "true" } else { "false" },
-        )
-        .replace("__TAILREMOTE_RPC_SECRET__", &secret_json)
-        .replace("__TAILREMOTE_RPC_CB__", &cb_json);
+/// Opens the viewer as a Tauri webview window (WebView2 on Windows, WKWebView on macOS).
+#[cfg(not(target_os = "linux"))]
+fn open_webview_viewer(
+    app: &AppHandle,
+    host: &HostConfig,
+    label: String,
+    target_url: url::Url,
+    init_script: String,
+    accepted_key: Option<String>,
+) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = accepted_key;
+    let window_title = format!("TailRemote - {}", host.name);
+    let nav_app = app.clone();
+    let nav_label = label.clone();
 
     #[allow(unused_mut)]
-    let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(target_url))
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(target_url))
         .title(&window_title)
         .inner_size(1280.0, 800.0)
         .min_inner_size(640.0, 400.0)
@@ -1705,12 +1922,12 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
             | PermissionKind::ClipboardRead
             | PermissionKind::AutomaticDownloads
             | PermissionKind::FileSystemAccess
-            | PermissionKind::Camera
-            | PermissionKind::Microphone
             | PermissionKind::DisplayCapture
             | PermissionKind::MediaKeySystemAccess
             | PermissionKind::WindowManagement
             | PermissionKind::Notifications => PermissionResponse::Allow,
+            // TailRemote never uses them.
+            PermissionKind::Camera | PermissionKind::Microphone => PermissionResponse::Deny,
             _ => PermissionResponse::Default,
         })
         .on_download(|webview, event| match event {
@@ -1745,22 +1962,30 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
     // `additional_browser_args` differs from the launcher window's WebView2 profile.
     #[cfg(target_os = "windows")]
     {
-        let viewer_profile_dir = app
+        let data_dir = app
             .path()
             .app_local_data_dir()
-            .map_err(|e| format!("Yerel veri klasörü alınamadı: {e}"))?
-            .join("viewer-profile");
+            .map_err(|e| format!("Yerel veri klasörü alınamadı: {e}"))?;
+        // Windows sharing a profile must also share their browser arguments, so a host with its
+        // own accepted key needs its own profile.
+        let (viewer_profile_dir, browser_args) = match &accepted_key {
+            Some(key) => (
+                data_dir.join("viewer-profiles").join(&label),
+                format!("{VIEWER_WEBVIEW2_ARGS} --ignore-certificate-errors-spki-list={key}"),
+            ),
+            None => (data_dir.join("viewer-profile"), VIEWER_WEBVIEW2_ARGS.to_string()),
+        };
 
         std::fs::create_dir_all(&viewer_profile_dir)
             .map_err(|e| format!("WebView2 profil klasörü oluşturulamadı: {e}"))?;
 
         builder = builder
             .data_directory(viewer_profile_dir)
-            .additional_browser_args(VIEWER_WEBVIEW2_ARGS);
+            .additional_browser_args(&browser_args);
     }
 
     let viewer = builder.build().map_err(|e| {
-        stop_loopback_proxy(&app, &label);
+        stop_loopback_proxy(app, &label);
         if let Some(state) = app.try_state::<SessionState>() {
             if let Ok(mut map) = state.rpc_sessions.lock() {
                 map.remove(&label);
@@ -1769,61 +1994,6 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
         format!("Uzak masaüstü penceresi açılamadı: {e}")
     })?;
 
-    // Native Linux GTK + WebKitGTK hooks:
-    // 1. Intercept Ctrl+Shift+F / Ctrl+Shift+D at the GTK window level (works on Wayland, X11, and error pages).
-    // 2. Allow self-signed TLS certs on WebKitGTK and exit fullscreen with a recovery page if load fails.
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(gtk_win) = viewer.gtk_window() {
-            let key_app = app.clone();
-            let key_label = label.clone();
-            gtk_win.connect_key_press_event(move |_, event| {
-                let required = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
-                if (event.state() & required) == required {
-                    let kv = event.keyval();
-                    if kv == gdk::keys::constants::F || kv == gdk::keys::constants::f {
-                        toggle_viewer_fullscreen(&key_app, Some(&key_label));
-                        return glib::Propagation::Stop;
-                    }
-                    if kv == gdk::keys::constants::D || kv == gdk::keys::constants::d {
-                        disconnect_viewer(&key_app, Some(&key_label));
-                        return glib::Propagation::Stop;
-                    }
-                }
-                glib::Propagation::Proceed
-            });
-        }
-
-        let err_win = viewer.clone();
-        let _ = viewer.with_webview(move |webview| {
-            let wv = webview.inner();
-            if let Some(settings) = WebViewExt::settings(&wv) {
-                settings.set_enable_webrtc(true);
-                settings.set_enable_media_stream(true);
-                settings.set_enable_mediasource(true);
-                settings.set_enable_media_capabilities(true);
-                settings.set_media_playback_requires_user_gesture(false);
-                settings.set_javascript_can_access_clipboard(true);
-                settings.set_hardware_acceleration_policy(
-                    webkit2gtk::HardwareAccelerationPolicy::Always,
-                );
-            }
-            if let Some(wdm) = wv.website_data_manager() {
-                wdm.set_tls_errors_policy(webkit2gtk::TLSErrorsPolicy::Ignore);
-            }
-
-            wv.connect_load_failed(move |web_view, _load_event, failing_uri, err| {
-                if failing_uri.contains(ACTION_HOST) {
-                    return true;
-                }
-                let _ = err_win.set_fullscreen(false);
-                let html = build_error_page_html(failing_uri, err.message());
-                web_view.load_alternate_html(&html, failing_uri, None);
-                true
-            });
-        });
-    }
-
     if let Some(state) = app.try_state::<SessionState>() {
         if let Ok(mut guard) = state.active_viewer_label.lock() {
             *guard = Some(label);
@@ -1831,7 +2001,7 @@ pub async fn open_remote_session(app: AppHandle, host: HostConfig) -> Result<(),
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    register_viewer_shortcuts(&app);
+    register_viewer_shortcuts(app);
 
     let _ = viewer.set_focus();
 
