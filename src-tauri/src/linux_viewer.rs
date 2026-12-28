@@ -244,15 +244,15 @@ impl Browser {
             "Page.addScriptToEvaluateOnNewDocument",
             json!({ "source": req.init_script }),
         )?;
-        if req.fullscreen {
-            self.set_fullscreen(&target, true)?;
-        }
+        // Also on the start page, which stays visible when the host accepts the connection but
+        // never answers. Its "close" button is the obvious way out then.
+        self.call("Runtime.evaluate", json!({ "expression": req.init_script }))?;
         self.send("Page.navigate", json!({ "url": req.url.as_str() }))?;
         Ok(target)
     }
 
     /// Handles menu actions until the window is closed.
-    fn run(&mut self, app: &AppHandle, target: &str) {
+    fn run(&mut self, app: &AppHandle, target: &str, url: &str) {
         loop {
             let msg = if self.pending.is_empty() {
                 match self.rx.recv() {
@@ -270,7 +270,7 @@ impl Browser {
                     return;
                 }
                 Msg::Browser(val) if val["method"] == "Runtime.bindingCalled" => {
-                    self.handle_menu(app, target, &val["params"])
+                    self.handle_menu(app, target, url, &val["params"])
                 }
                 Msg::Browser(_) => Ok(()),
             };
@@ -280,7 +280,13 @@ impl Browser {
         }
     }
 
-    fn handle_menu(&mut self, app: &AppHandle, target: &str, params: &Value) -> Result<(), String> {
+    fn handle_menu(
+        &mut self,
+        app: &AppHandle,
+        target: &str,
+        url: &str,
+        params: &Value,
+    ) -> Result<(), String> {
         if params["name"] != BINDING {
             return Ok(());
         }
@@ -290,6 +296,10 @@ impl Browser {
             (Some("act"), Some("toggle-fullscreen")) => {
                 let (_, current) = self.window(target)?;
                 self.set_fullscreen(target, !current)
+            }
+            (Some("act"), Some("enter-fullscreen")) => self.set_fullscreen(target, true),
+            (Some("act"), Some("retry")) => {
+                self.send("Page.navigate", json!({ "url": url })).map(|_| ())
             }
             (Some("act"), Some("disconnect")) => {
                 self.send("Browser.close", json!({})).map(|_| ())
@@ -338,7 +348,6 @@ pub struct ViewerRequest {
     pub label: String,
     pub url: url::Url,
     pub init_script: String,
-    pub fullscreen: bool,
     /// Key of the host's certificate, already checked by `certs`.
     pub accepted_key: Option<String>,
 }
@@ -415,7 +424,7 @@ fn run_viewer(
     let opened = client.open_page(&req);
     let _ = ready.send(opened.as_ref().map(|_| ()).map_err(Clone::clone));
     match &opened {
-        Ok(target) => client.run(app, target),
+        Ok(target) => client.run(app, target, req.url.as_str()),
         Err(_) => {
             let _ = client.send("Browser.close", json!({}));
         }

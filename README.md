@@ -36,6 +36,7 @@ Video and audio streaming run through TailRemote's native WebRTC / HEVC web inte
   - `Ctrl+Shift+D`: Disconnect and return to the launcher.
   - **Movable session menu** (`Share File`, `Cursor`, `Fullscreen`, `Disconnect`): a small grip on the window edge appears when the mouse comes near. Click it to open the menu, or drag it to any edge; the position is remembered. It stays clear of TailRemote's own top-center toolbar.
   - `Ctrl+Shift+M`: Show or hide the session menu.
+  - **Never stuck on a black screen:** The window goes fullscreen only once the picture arrives. Until then it keeps its normal close button, and a card with **Close connection** is shown; after 20 seconds without a picture it also offers **Try again**.
 
 ---
 
@@ -99,8 +100,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client.exe`
-- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.3.1_x64-setup.exe`
-- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.3.1_x64_en-US.msi`
+- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.3.2_x64-setup.exe`
+- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.3.2_x64_en-US.msi`
 
 ### macOS (`.dmg` & `.app`)
 ```bash
@@ -109,7 +110,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run tauri build -- --target universal-apple-darwin
 ```
 Outputs:
-- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.3.1_universal.dmg`
+- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.3.2_universal.dmg`
 
 ### Linux (`.AppImage` & `.deb`)
 ```bash
@@ -118,8 +119,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client`
-- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.3.1_amd64.AppImage`
-- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.3.1_amd64.deb`
+- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.3.2_amd64.AppImage`
+- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.3.2_amd64.deb`
 
 ---
 

@@ -36,6 +36,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
   window.__tailremoteInit = true;
 
   let showCursor = __TAILREMOTE_INITIAL_SHOW_CURSOR__;
+  const START_FULLSCREEN = __TAILREMOTE_START_FULLSCREEN__;
   const MENU_POSITION = __TAILREMOTE_MENU_POSITION__;
   // Set only on Linux, where the page runs in a Chrome window and talks to the app through a
   // DevTools binding. Chrome's own clipboard works there and is left alone.
@@ -810,6 +811,99 @@ const VIEWER_INIT_SCRIPT: &str = r###"
 
     bar.append(fileBtn, cursorBtn, fsBtn, dcBtn);
 
+    // Shown while there is no picture, so a stuck connection always has a visible way out. It sits
+    // at the bottom to leave TailRemote's own sign-in and error card in the centre free.
+    const card = document.createElement('div');
+    card.setAttribute('role', 'status');
+    card.style.cssText = [
+      'position:absolute',
+      'left:50%',
+      'bottom:32px',
+      'transform:translateX(-50%)',
+      'box-sizing:border-box',
+      'max-width:calc(100% - 24px)',
+      'display:none',
+      'flex-direction:column',
+      'align-items:center',
+      'gap:12px',
+      'padding:16px 20px',
+      'border-radius:12px',
+      'background:rgba(9,13,22,0.96)',
+      'border:1px solid rgba(148,163,184,0.45)',
+      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
+      'font-size:15px',
+      'line-height:1.4',
+      'text-align:center',
+      'color:#f1f5f9',
+      'box-shadow:0 8px 24px rgba(0,0,0,0.45)',
+      'pointer-events:auto',
+      'cursor:default',
+    ].join(';');
+    const cardText = document.createElement('div');
+    const cardButtons = document.createElement('div');
+    cardButtons.style.cssText = 'display:flex;flex-wrap:wrap;justify-content:center;gap:10px;';
+    const retryBtn = mkBtn(isTr ? 'Yeniden dene' : 'Try again', '#1e293b');
+    const closeBtn = mkBtn(isTr ? '✕ Bağlantıyı kapat' : '✕ Close connection', '#dc2626', 'Ctrl+Shift+D');
+    for (const b of [retryBtn, closeBtn]) {
+      b.style.fontSize = '15px';
+      b.style.padding = '9px 18px';
+    }
+    retryBtn.addEventListener('click', () => {
+      // On Linux the page may still be the local start page, so the app loads the host again.
+      if (NATIVE_HOST) triggerAction('retry');
+      else location.reload();
+    });
+    closeBtn.addEventListener('click', () => triggerAction('disconnect'));
+    cardButtons.append(retryBtn, closeBtn);
+    card.append(cardText, cardButtons);
+
+    const CARD_DELAY_MS = 1500;
+    const NO_PICTURE_MS = 20000;
+    let waitingSince = Date.now();
+    let hadPicture = false;
+
+    const isShown = (el) => el.getClientRects().length > 0;
+    function hasPicture() {
+      const connection = document.getElementById('connection');
+      if (connection && isShown(connection)) return false;
+      return Array.from(document.querySelectorAll('video')).some(
+        (v) => v.videoWidth > 0 && v.readyState >= 2
+      );
+    }
+
+    function checkPicture() {
+      if (hasPicture()) {
+        card.style.display = 'none';
+        waitingSince = null;
+        if (!hadPicture) {
+          hadPicture = true;
+          // Not earlier: until then the window keeps its normal title bar and close button.
+          if (START_FULLSCREEN) triggerAction('enter-fullscreen');
+        }
+        return;
+      }
+      // The host is asking for a code or password: that takes as long as the user needs.
+      const asking = Array.from(document.querySelectorAll('form input')).some(isShown);
+      if (waitingSince === null || asking) waitingSince = Date.now();
+      const waited = Date.now() - waitingSince;
+      const failed = waited >= NO_PICTURE_MS;
+      if (asking) {
+        cardText.textContent = isTr ? 'Uzak bilgisayar giriş bekliyor' : 'The remote computer is waiting for sign-in';
+      } else if (failed) {
+        cardText.textContent = isTr
+          ? 'Uzak bilgisayardan görüntü gelmiyor. Ekranı takılmış olabilir.'
+          : 'No picture from the remote computer. Its screen may be stuck.';
+      } else {
+        const seconds = Math.floor(waited / 1000);
+        cardText.textContent = isTr ? `Bağlanıyor… ${seconds} sn` : `Connecting… ${seconds} s`;
+      }
+      retryBtn.style.display = failed ? '' : 'none';
+      card.style.borderColor = failed ? 'rgba(239,68,68,0.75)' : 'rgba(148,163,184,0.45)';
+      if (asking || waited >= CARD_DELAY_MS) card.style.display = 'flex';
+    }
+    checkPicture();
+    setInterval(checkPicture, 500);
+
     const toastEl = document.createElement('div');
     toastEl.style.cssText = [
       'position:absolute',
@@ -841,7 +935,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     }
     hudToastFn = showToast;
 
-    shadow.append(grip, bar, toastEl, fileInput);
+    shadow.append(grip, bar, card, toastEl, fileInput);
 
     const GRIP_LONG = 52;
     const GRIP_THICK = 12;
@@ -930,7 +1024,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     };
 
     // Keep keyboard focus on the remote screen and clicks out of TailRemote's own handlers.
-    for (const el of [grip, bar]) {
+    for (const el of [grip, bar, card]) {
       el.addEventListener('mousedown', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
@@ -1565,6 +1659,10 @@ fn dispatch_rpc_command(
                         "toggle-fullscreen" => {
                             toggle_viewer_fullscreen(win.app_handle(), Some(win.label()));
                         }
+                        // Sent by the page when the first picture arrives.
+                        "enter-fullscreen" => {
+                            let _ = win.set_fullscreen(true);
+                        }
                         "disconnect" => {
                             disconnect_viewer(win.app_handle(), Some(win.label()));
                         }
@@ -1834,6 +1932,10 @@ pub async fn open_remote_session(
             "__TAILREMOTE_INITIAL_SHOW_CURSOR__",
             if host.show_cursor { "true" } else { "false" },
         )
+        .replace(
+            "__TAILREMOTE_START_FULLSCREEN__",
+            if host.start_fullscreen { "true" } else { "false" },
+        )
         .replace("__TAILREMOTE_MENU_POSITION__", &menu_json)
         .replace("__TAILREMOTE_RPC_SECRET__", &secret_json)
         .replace("__TAILREMOTE_RPC_CB__", &cb_json);
@@ -1844,7 +1946,6 @@ pub async fn open_remote_session(
             label: label.clone(),
             url: target_url,
             init_script,
-            fullscreen: host.start_fullscreen,
             accepted_key,
         };
         crate::linux_viewer::open(app.clone(), request)
@@ -1896,7 +1997,6 @@ fn open_webview_viewer(
         .inner_size(1280.0, 800.0)
         .min_inner_size(640.0, 400.0)
         .center()
-        .fullscreen(host.start_fullscreen)
         .decorations(true)
         .browser_accelerator_keys(false)
         .disable_drag_drop_handler()
