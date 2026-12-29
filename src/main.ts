@@ -36,6 +36,7 @@ const I18N = {
     waiting: "Idle",
     fullscreenBadge: "Fullscreen",
     cursorBadge: "Cursor",
+    clipboardOffBadge: "Clipboard off",
     connect: "Connect",
     opening: "Opening...",
     checkStatusTitle: "Check status (TCP)",
@@ -63,6 +64,7 @@ const I18N = {
     fieldMacPh: "AA:BB:CC:DD:EE:FF (for Wake-on-LAN)",
     fieldFullscreen: "Launch directly in fullscreen",
     fieldShowCursor: "Always show local OS mouse cursor",
+    fieldShareClipboard: "Share clipboard (can be switched during a session)",
     cancel: "Cancel",
     update: "Update",
     save: "Save",
@@ -131,6 +133,7 @@ const I18N = {
     waiting: "Bekliyor",
     fullscreenBadge: "Tam Ekran",
     cursorBadge: "İmleç",
+    clipboardOffBadge: "Pano kapalı",
     connect: "Bağlan",
     opening: "Açılıyor...",
     checkStatusTitle: "Durum kontrolü (TCP)",
@@ -158,6 +161,7 @@ const I18N = {
     fieldMacPh: "AA:BB:CC:DD:EE:FF (Wake-on-LAN için)",
     fieldFullscreen: "Bağlanıldığında doğrudan tam ekran başlat",
     fieldShowCursor: "Yerel fare imlecini her zaman görünür tut",
+    fieldShareClipboard: "Panoyu paylaş (oturum sırasında da değiştirilebilir)",
     cancel: "İptal",
     update: "Güncelle",
     save: "Kaydet",
@@ -342,6 +346,7 @@ function discoveredToHostConfig(d: DiscoveredHost): HostConfig {
     mac_address: null,
     start_fullscreen: true,
     show_cursor: false,
+    share_clipboard: true,
   };
 }
 
@@ -391,6 +396,7 @@ async function handleSaveDiscovered(d: DiscoveredHost): Promise<void> {
     mac_address: null,
     start_fullscreen: true,
     show_cursor: false,
+    share_clipboard: true,
   };
   try {
     hosts = await saveHosts([...hosts, record]);
@@ -531,6 +537,7 @@ async function handleSaveForm(formData: {
   mac_address: string;
   start_fullscreen: boolean;
   show_cursor: boolean;
+  share_clipboard: boolean;
 }): Promise<void> {
   const tr = t();
   const name = formData.name.trim();
@@ -567,6 +574,7 @@ async function handleSaveForm(formData: {
     mac_address: mac ? mac : null,
     start_fullscreen: formData.start_fullscreen,
     show_cursor: formData.show_cursor,
+    share_clipboard: formData.share_clipboard,
   };
 
   const nextHosts = editingHostId
@@ -758,6 +766,13 @@ function buildHostCard(host: HostConfig): HTMLElement {
     cursorBadge.className = "meta-badge";
     cursorBadge.textContent = tr.cursorBadge;
     badges.appendChild(cursorBadge);
+  }
+
+  if (!host.share_clipboard) {
+    const clipboardBadge = document.createElement("span");
+    clipboardBadge.className = "meta-badge";
+    clipboardBadge.textContent = tr.clipboardOffBadge;
+    badges.appendChild(clipboardBadge);
   }
 
   header.append(pill, badges);
@@ -1010,6 +1025,15 @@ function buildFormModal(): HTMLElement | null {
   cursorText.textContent = tr.fieldShowCursor;
   cursorLabel.append(cursorCheckbox, cursorText);
 
+  const clipboardLabel = document.createElement("label");
+  clipboardLabel.className = "checkbox-row form-field full";
+  const clipboardCheckbox = document.createElement("input");
+  clipboardCheckbox.type = "checkbox";
+  clipboardCheckbox.checked = existing?.share_clipboard ?? true;
+  const clipboardText = document.createElement("span");
+  clipboardText.textContent = tr.fieldShareClipboard;
+  clipboardLabel.append(clipboardCheckbox, clipboardText);
+
   grid.append(
     makeField(tr.fieldName, true, nameInput),
     makeField(tr.fieldHost, true, hostInput, tr.fieldHostHint),
@@ -1018,7 +1042,8 @@ function buildFormModal(): HTMLElement | null {
     makeField(tr.fieldPath, true, pathInput),
     makeField(tr.fieldMac, true, macInput),
     fsLabel,
-    cursorLabel
+    cursorLabel,
+    clipboardLabel
   );
 
   if (modalError) {
@@ -1059,6 +1084,7 @@ function buildFormModal(): HTMLElement | null {
       mac_address: macInput.value,
       start_fullscreen: fsCheckbox.checked,
       show_cursor: cursorCheckbox.checked,
+      share_clipboard: clipboardCheckbox.checked,
     });
   });
 

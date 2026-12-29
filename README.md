@@ -29,12 +29,13 @@ Video and audio streaming run through TailRemote's native WebRTC / HEVC web inte
   - **Cross-Platform `http://` Loopback Bridge:** For plain `http://` LAN hosts (where browsers restrict APIs such as `navigator.clipboard` to Secure Contexts), the client automatically exposes a local `127.0.0.1` loopback bridge so signaling and clipboard APIs work seamlessly while WebRTC media flows peer-to-peer over LAN UDP.
   - **Direct OS Clipboard & File Sharing:** Automatically bridges `navigator.clipboard` (both plain text and PNG images) directly to the host OS clipboard in Rust (no browser permission prompts or modal drawers), supports native drag-and-drop onto TailRemote's 3-zone drop overlay, includes a HUD **Share File** picker for fullscreen sessions, and saves remote downloads directly to your Downloads folder (`on_download`) with toast feedback.
   - **Optional Local Cursor Visibility:** Per-host **Always show local OS mouse cursor** setting (plus a live **Cursor: On/Off** HUD toggle) keeps the native OS pointer visible when the remote stream hides the local cursor.
+  - **Clipboard On/Off:** Turn clipboard sharing off from the session menu (**Clipboard: On/Off**), for example before copying a password, or per host with the **Share clipboard** setting. While it is off, `Ctrl+V` pastes what the remote computer itself has copied, and text copied there does not reach your clipboard. It does not take back anything that was already shared.
   - **Permissions (Windows & macOS):** Automatically grants `Autoplay`, `PointerLock`, `ClipboardRead`, `AutomaticDownloads`, `FileSystemAccess`, `DisplayCapture`, `MediaKeySystemAccess`, `WindowManagement`, and `Notifications`. `Camera` and `Microphone` are always denied. On Linux only clipboard access is granted and everything else is denied.
 - **Game-Friendly Controls:**
   - `ESC` and `F11` pass straight through to the remote desktop / game.
   - `Ctrl+Shift+F`: Toggle fullscreen.
   - `Ctrl+Shift+D`: Disconnect and return to the launcher.
-  - **Movable session menu** (`Share File`, `Cursor`, `Fullscreen`, `Disconnect`): a small grip on the window edge appears when the mouse comes near. Click it to open the menu, or drag it to any edge; the position is remembered. It stays clear of TailRemote's own top-center toolbar.
+  - **Movable session menu** (`Share File`, `Clipboard`, `Cursor`, `Fullscreen`, `Disconnect`): a small grip on the window edge appears when the mouse comes near. Click it to open the menu, or drag it to any edge; the position is remembered. It stays clear of TailRemote's own top-center toolbar.
   - `Ctrl+Shift+M`: Show or hide the session menu.
   - **Never stuck on a black screen:** The window goes fullscreen only once the picture arrives. Until then it keeps its normal close button, and a card with **Close connection** is shown; after 20 seconds without a picture it also offers **Try again**.
 
@@ -100,8 +101,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client.exe`
-- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.3.2_x64-setup.exe`
-- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.3.2_x64_en-US.msi`
+- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.3.3_x64-setup.exe`
+- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.3.3_x64_en-US.msi`
 
 ### macOS (`.dmg` & `.app`)
 ```bash
@@ -110,7 +111,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run tauri build -- --target universal-apple-darwin
 ```
 Outputs:
-- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.3.2_universal.dmg`
+- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.3.3_universal.dmg`
 
 ### Linux (`.AppImage` & `.deb`)
 ```bash
@@ -119,8 +120,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client`
-- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.3.2_amd64.AppImage`
-- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.3.2_amd64.deb`
+- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.3.3_amd64.AppImage`
+- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.3.3_amd64.deb`
 
 ---
 

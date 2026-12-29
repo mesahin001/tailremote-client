@@ -27,7 +27,7 @@ const PREFLIGHT_TIMEOUT_MS: u64 = 1800;
 const VIEWER_WEBVIEW2_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --enable-features=PlatformHEVCDecoderSupport";
 
 /// Injected into every viewer window so `Ctrl+Shift+F`, `Ctrl+Shift+D`, `Ctrl+Shift+M`, a movable
-/// edge menu (share file, cursor visibility, fullscreen, disconnect), and a direct
+/// edge menu (share file, clipboard switch, cursor visibility, fullscreen, disconnect), and a direct
 /// native OS clipboard buffer bridge (text + PNG image sync via `navigator.clipboard`)
 /// work seamlessly across all platforms without permission prompts or modal drawers.
 const VIEWER_INIT_SCRIPT: &str = r###"
@@ -39,7 +39,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
   const START_FULLSCREEN = __TAILREMOTE_START_FULLSCREEN__;
   const MENU_POSITION = __TAILREMOTE_MENU_POSITION__;
   // Set only on Linux, where the page runs in a Chrome window and talks to the app through a
-  // DevTools binding. Chrome's own clipboard works there and is left alone.
+  // DevTools binding. Chrome's own clipboard works there and only gets the on/off switch.
   const NATIVE_HOST = typeof window.__tailremoteHost === 'function' ? window.__tailremoteHost : null;
   const RPC_SECRET = __TAILREMOTE_RPC_SECRET__;
   const RPC_CB_NAME = __TAILREMOTE_RPC_CB__;
@@ -288,22 +288,79 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     },
   };
 
-  let patched = Boolean(NATIVE_HOST);
-  if (nativeClipboard && !patched) {
+  // Clipboard switch. While it is off the page finds an empty clipboard, so Ctrl+V pastes what the
+  // remote computer itself has copied, and text copied there does not reach this computer.
+  // Reporting "empty" and "written" instead of failing keeps TailRemote from showing its own
+  // paste and copy prompts.
+  const SHARE_CLIPBOARD_KEY = '__tailremoteShareClipboard';
+  let shareClipboard = __TAILREMOTE_INITIAL_SHARE_CLIPBOARD__;
+  try {
+    // "Try again" reloads the page. That must not turn sharing back on.
+    const saved = sessionStorage.getItem(SHARE_CLIPBOARD_KEY);
+    if (saved !== null) shareClipboard = saved === '1';
+  } catch {}
+
+  function setShareClipboard(on) {
+    shareClipboard = on;
+    try {
+      sessionStorage.setItem(SHARE_CLIPBOARD_KEY, on ? '1' : '0');
+    } catch {}
+  }
+
+  // A copy button pressed on the page itself is a deliberate copy and always works.
+  const isCopyButtonClick = () => {
+    const ev = window.event;
+    return Boolean(ev && ev.type === 'click' && ev.isTrusted);
+  };
+
+  function gateClipboard(target) {
+    const gated = {};
+    for (const [name, emptyValue] of [['readText', () => ''], ['read', () => []]]) {
+      if (typeof target[name] !== 'function') continue;
+      const original = target[name].bind(target);
+      gated[name] = async () => {
+        if (!shareClipboard) return emptyValue();
+        const result = await original();
+        // It may have been switched off while the clipboard was being read.
+        return shareClipboard ? result : emptyValue();
+      };
+    }
+    for (const name of ['writeText', 'write']) {
+      if (typeof target[name] !== 'function') continue;
+      const original = target[name].bind(target);
+      gated[name] = async (data) => {
+        if (shareClipboard || isCopyButtonClick()) await original(data);
+      };
+    }
+    return gated;
+  }
+
+  // TailRemote also takes the clipboard from the browser's paste event. Text boxes on the page,
+  // such as the sign-in code, belong to this computer and keep working.
+  window.addEventListener('paste', (ev) => {
+    if (shareClipboard) return;
+    if (ev.target instanceof HTMLInputElement) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+  }, true);
+
+  const gatedClipboard = gateClipboard(NATIVE_HOST ? nativeClipboard || {} : bridgedClipboard);
+  let patched = false;
+  if (nativeClipboard) {
     try {
       Object.defineProperties(nativeClipboard, {
-        readText: { value: bridgedClipboard.readText, configurable: true },
-        read: { value: bridgedClipboard.read, configurable: true },
-        writeText: { value: bridgedClipboard.writeText, configurable: true },
-        write: { value: bridgedClipboard.write, configurable: true },
+        readText: { value: gatedClipboard.readText, configurable: true },
+        read: { value: gatedClipboard.read, configurable: true },
+        writeText: { value: gatedClipboard.writeText, configurable: true },
+        write: { value: gatedClipboard.write, configurable: true },
       });
       patched = true;
     } catch {}
   }
-  if (!patched) {
+  if (!patched && !NATIVE_HOST) {
     try {
       Object.defineProperty(navigator, 'clipboard', {
-        value: bridgedClipboard,
+        value: { ...bridgedClipboard, ...gatedClipboard },
         configurable: true,
       });
     } catch {}
@@ -770,6 +827,35 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       applyCursorStyle(showCursor);
     });
 
+    const clipBtn = mkBtn(
+      '',
+      '#1e293b',
+      isTr
+        ? 'Kopyala-yapıştırı iki bilgisayar arasında paylaş. Şifre kopyalarken kapatabilirsin.'
+        : 'Share copy and paste between both computers. Turn it off while copying a password.'
+    );
+    const syncClipBtn = () => {
+      clipBtn.textContent = isTr
+        ? shareClipboard
+          ? 'Pano: Açık'
+          : 'Pano: Kapalı'
+        : shareClipboard
+          ? 'Clipboard: On'
+          : 'Clipboard: Off';
+      clipBtn.setAttribute('aria-pressed', String(shareClipboard));
+      clipBtn.style.background = shareClipboard ? '#0369a1' : '#1e293b';
+      clipBtn.style.borderColor = shareClipboard
+        ? 'rgba(56,189,248,0.65)'
+        : 'rgba(148,163,184,0.25)';
+    };
+    syncClipBtn();
+    clipBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setShareClipboard(!shareClipboard);
+      syncClipBtn();
+    });
+
     const fileBtn = mkBtn(
       isTr ? 'Dosya Paylaş' : 'Share File',
       '#1e293b',
@@ -809,7 +895,7 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       fileInput.click();
     });
 
-    bar.append(fileBtn, cursorBtn, fsBtn, dcBtn);
+    bar.append(fileBtn, clipBtn, cursorBtn, fsBtn, dcBtn);
 
     // Shown while there is no picture, so a stuck connection always has a visible way out. It sits
     // at the bottom to leave TailRemote's own sign-in and error card in the centre free.
@@ -1931,6 +2017,10 @@ pub async fn open_remote_session(
         .replace(
             "__TAILREMOTE_INITIAL_SHOW_CURSOR__",
             if host.show_cursor { "true" } else { "false" },
+        )
+        .replace(
+            "__TAILREMOTE_INITIAL_SHARE_CLIPBOARD__",
+            if host.share_clipboard { "true" } else { "false" },
         )
         .replace(
             "__TAILREMOTE_START_FULLSCREEN__",

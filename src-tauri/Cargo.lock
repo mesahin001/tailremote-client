@@ -2860,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "tailremote-client"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "native-tls",

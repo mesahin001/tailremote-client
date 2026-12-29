@@ -10,6 +10,7 @@ export interface HostConfig {
   mac_address: string | null;
   start_fullscreen: boolean;
   show_cursor: boolean;
+  share_clipboard: boolean;
 }
 
 export interface HostStatus {

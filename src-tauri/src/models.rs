@@ -13,6 +13,10 @@ fn default_start_fullscreen() -> bool {
     true
 }
 
+fn default_share_clipboard() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
     pub id: String,
@@ -30,6 +34,9 @@ pub struct HostConfig {
     pub start_fullscreen: bool,
     #[serde(default)]
     pub show_cursor: bool,
+    /// Whether a session starts with clipboard sharing on.
+    #[serde(default = "default_share_clipboard")]
+    pub share_clipboard: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,5 +156,27 @@ impl HostConfig {
         let path_suffix = self.path.as_deref().unwrap_or("");
         let raw = format!("{}://{}{}", self.protocol, self.socket_addr_string(), path_suffix);
         url::Url::parse(&raw).map_err(|e| format!("Geçersiz hedef URL ({raw}): {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HostConfig;
+
+    #[test]
+    fn clipboard_sharing_stays_on_for_hosts_saved_by_older_versions() {
+        let old: HostConfig =
+            serde_json::from_str(r#"{"id":"a","name":"PC","host":"10.0.0.2"}"#).unwrap();
+        assert!(old.share_clipboard);
+    }
+
+    #[test]
+    fn clipboard_sharing_choice_survives_saving() {
+        let mut host: HostConfig =
+            serde_json::from_str(r#"{"id":"a","name":"PC","host":"10.0.0.2"}"#).unwrap();
+        host.share_clipboard = false;
+        let json = serde_json::to_string(&host.normalized().unwrap()).unwrap();
+        let loaded: HostConfig = serde_json::from_str(&json).unwrap();
+        assert!(!loaded.share_clipboard);
     }
 }
