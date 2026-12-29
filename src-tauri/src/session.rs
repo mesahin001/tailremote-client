@@ -313,6 +313,13 @@ const VIEWER_INIT_SCRIPT: &str = r###"
     return Boolean(ev && ev.type === 'click' && ev.isTrusted);
   };
 
+  // Text last seen in the local clipboard, and text last sent by a right-click.
+  let lastKnownText = '';
+  let lastSentText = null;
+  let lastSentAt = 0;
+  // The local clipboard can only change while this window is not in use.
+  let localMayHaveChanged = true;
+
   function gateClipboard(target) {
     const gated = {};
     for (const [name, emptyValue] of [['readText', () => ''], ['read', () => []]]) {
@@ -329,7 +336,14 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       if (typeof target[name] !== 'function') continue;
       const original = target[name].bind(target);
       gated[name] = async (data) => {
-        if (shareClipboard || isCopyButtonClick()) await original(data);
+        if (!shareClipboard && !isCopyButtonClick()) return;
+        if (name === 'writeText') {
+          // The host reports text we just sent back to us. Writing it again would strip the
+          // formatting from what was copied here.
+          if (data === lastSentText && Date.now() - lastSentAt < 3000) return;
+          lastKnownText = String(data ?? '');
+        }
+        await original(data);
       };
     }
     return gated;
@@ -365,6 +379,90 @@ const VIEWER_INIT_SCRIPT: &str = r###"
       });
     } catch {}
   }
+
+  // TailRemote sends the local clipboard only on a paste shortcut, so "Paste" in a right-click menu
+  // of the remote computer would not know about it. Send new text when the right button goes down.
+  // Text that is already known is not sent again: the remote computer may hold a newer copy.
+  const markLocalMayHaveChanged = () => {
+    localMayHaveChanged = true;
+  };
+  window.addEventListener('blur', markLocalMayHaveChanged);
+  document.addEventListener('visibilitychange', markLocalMayHaveChanged);
+
+  async function sendTextForRightClick() {
+    if (!shareClipboard || !localMayHaveChanged) return;
+    localMayHaveChanged = false;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text || text === lastKnownText || !shareClipboard) return;
+      lastKnownText = text;
+      lastSentText = text;
+      lastSentAt = Date.now();
+      const res = await fetch('/api/clipboard', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+    } catch {
+      // Try again on the next right-click.
+      lastKnownText = '';
+      lastSentText = null;
+      localMayHaveChanged = true;
+    }
+  }
+
+  const isOnRemoteScreen = (target) => {
+    const stage = document.getElementById('stage');
+    return Boolean(stage && target instanceof Node && stage.contains(target));
+  };
+
+  window.addEventListener('mousedown', (ev) => {
+    if (ev.button === 2 && ev.isTrusted && isOnRemoteScreen(ev.target)) void sendTextForRightClick();
+  }, true);
+
+  // A Mac pastes with Cmd+V and ignores Ctrl+V. Press Cmd+V there when Ctrl+V is pressed here,
+  // unless TailRemote's own "Swap Ctrl / Cmd" setting already does it.
+  const LOCAL_IS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent || '');
+  let remoteIsMac = false;
+
+  async function detectRemotePlatform() {
+    try {
+      const res = await fetch('/api/status', { cache: 'no-store' });
+      if (res.ok) remoteIsMac = (await res.json()).platform === 'macos';
+    } catch {}
+  }
+  // Media events do not bubble, but they can be captured. This fires for every new connection.
+  document.addEventListener('loadeddata', () => void detectRemotePlatform(), true);
+
+  function swapsCtrlAndCmd() {
+    try {
+      return localStorage.getItem('tailremote.swapCtrlCmd') === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  window.addEventListener('keydown', (ev) => {
+    if (!ev.isTrusted || !ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey) return;
+    if (ev.code === 'KeyC' || ev.code === 'KeyX') localMayHaveChanged = false;
+    if (ev.code !== 'KeyV' || LOCAL_IS_MAC || !remoteIsMac || swapsCtrlAndCmd()) return;
+    if (!isOnRemoteScreen(ev.target)) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    if (ev.repeat) return;
+    const send = (type, code, key, mods) =>
+      ev.target.dispatchEvent(
+        new KeyboardEvent(type, { code, key, ...mods, bubbles: true, cancelable: true })
+      );
+    send('keyup', 'ControlLeft', 'Control', {});
+    send('keyup', 'ControlRight', 'Control', {});
+    send('keydown', 'MetaLeft', 'Meta', { metaKey: true });
+    send('keydown', 'KeyV', 'v', { metaKey: true });
+    send('keyup', 'KeyV', 'v', { metaKey: true });
+    send('keyup', 'MetaLeft', 'Meta', {});
+  }, true);
 
   if (!NATIVE_HOST && navigator.permissions && typeof navigator.permissions.query === 'function') {
     const origPermQuery = navigator.permissions.query.bind(navigator.permissions);

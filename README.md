@@ -38,6 +38,7 @@ Video and audio streaming run through TailRemote's native WebRTC / HEVC web inte
   - **Linux Chrome/Chromium:** The WebKitGTK packages of Ubuntu and Debian are built without WebRTC, so the remote screen opens in an address-bar-free window of the installed Chrome, Chromium, Brave, Edge, or Vivaldi. Each host has its own browser profile, separate from your normal one, so its login is remembered. Closing the launcher during a session only hides it.
   - **Cross-Platform `http://` Loopback Bridge:** For plain `http://` LAN hosts (where browsers restrict APIs such as `navigator.clipboard` to Secure Contexts), the client automatically exposes a local `127.0.0.1` loopback bridge so signaling and clipboard APIs work seamlessly while WebRTC media flows peer-to-peer over LAN UDP.
   - **Direct OS Clipboard & File Sharing:** Automatically bridges `navigator.clipboard` (both plain text and PNG images) directly to the host OS clipboard in Rust (no browser permission prompts or modal drawers), supports native drag-and-drop onto TailRemote's 3-zone drop overlay, includes a HUD **Share File** picker for fullscreen sessions, and saves remote downloads directly to your Downloads folder (`on_download`) with toast feedback.
+  - **Pasting into the remote computer:** Text copied here is sent when you press the paste shortcut or right-click on the remote screen, so **Paste** in a right-click menu works too. On a Mac host, `Ctrl+V` from Windows or Linux is sent as `Cmd+V`. For all other shortcuts, use TailRemote's own **Swap Ctrl / Cmd** setting.
   - **Optional Local Cursor Visibility:** Per-host **Always show local OS mouse cursor** setting (plus a live **Cursor: On/Off** HUD toggle) keeps the native OS pointer visible when the remote stream hides the local cursor.
   - **Clipboard On/Off:** Turn clipboard sharing off from the session menu (**Clipboard: On/Off**), for example before copying a password, or per host with the **Share clipboard** setting. While it is off, `Ctrl+V` pastes what the remote computer itself has copied, and text copied there does not reach your clipboard. It does not take back anything that was already shared.
   - **Permissions (Windows & macOS):** Automatically grants `Autoplay`, `PointerLock`, `ClipboardRead`, `AutomaticDownloads`, `FileSystemAccess`, `DisplayCapture`, `MediaKeySystemAccess`, `WindowManagement`, and `Notifications`. `Camera` and `Microphone` are always denied. On Linux only clipboard access is granted and everything else is denied.
@@ -111,8 +112,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client.exe`
-- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.3.4_x64-setup.exe`
-- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.3.4_x64_en-US.msi`
+- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.3.5_x64-setup.exe`
+- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.3.5_x64_en-US.msi`
 
 ### macOS (`.dmg` & `.app`)
 ```bash
@@ -121,7 +122,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run tauri build -- --target universal-apple-darwin
 ```
 Outputs:
-- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.3.4_universal.dmg`
+- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.3.5_universal.dmg`
 
 ### Linux (`.AppImage` & `.deb`)
 ```bash
@@ -130,8 +131,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client`
-- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.3.4_amd64.AppImage`
-- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.3.4_amd64.deb`
+- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.3.5_amd64.AppImage`
+- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.3.5_amd64.deb`
 
 ---
 
