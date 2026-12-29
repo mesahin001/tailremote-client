@@ -6,6 +6,16 @@
 
 Video and audio streaming run through TailRemote's native WebRTC / HEVC web interface using **WebView2 (Windows)**, **WKWebView (macOS)**, and a dedicated **Chrome/Chromium window (Linux)**.
 
+## Screenshots
+
+![Launcher with saved hosts and a new host found on the network](docs/screenshots/launcher.png)
+
+![Remote session with the session menu open](docs/screenshots/session-menu.png)
+
+<img src="docs/screenshots/host-settings.png" alt="Host settings form" width="720">
+
+*Names and addresses are examples, and the remote desktop shown in the session is an illustration.*
+
 ---
 
 ## Features
@@ -101,8 +111,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client.exe`
-- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.3.3_x64-setup.exe`
-- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.3.3_x64_en-US.msi`
+- `src-tauri/target/release/bundle/nsis/TailRemote Desktop Client_0.3.4_x64-setup.exe`
+- `src-tauri/target/release/bundle/msi/TailRemote Desktop Client_0.3.4_x64_en-US.msi`
 
 ### macOS (`.dmg` & `.app`)
 ```bash
@@ -111,7 +121,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm run tauri build -- --target universal-apple-darwin
 ```
 Outputs:
-- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.3.3_universal.dmg`
+- `src-tauri/target/universal-apple-darwin/release/bundle/dmg/TailRemote Desktop Client_0.3.4_universal.dmg`
 
 ### Linux (`.AppImage` & `.deb`)
 ```bash
@@ -120,8 +130,8 @@ npm run tauri build
 ```
 Outputs:
 - `src-tauri/target/release/tailremote-client`
-- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.3.3_amd64.AppImage`
-- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.3.3_amd64.deb`
+- `src-tauri/target/release/bundle/appimage/TailRemote Desktop Client_0.3.4_amd64.AppImage`
+- `src-tauri/target/release/bundle/deb/TailRemote Desktop Client_0.3.4_amd64.deb`
 
 ---
 

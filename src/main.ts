@@ -59,7 +59,7 @@ const I18N = {
     fieldProtocol: "Protocol",
     fieldPort: "Port",
     fieldPath: "Path / Token (Optional)",
-    fieldPathPh: "e.g. /display/DISPLAY1 or /t/NCRP5V",
+    fieldPathPh: "e.g. /display/DISPLAY1 or /t/TOKEN",
     fieldMac: "MAC Address (Optional)",
     fieldMacPh: "AA:BB:CC:DD:EE:FF (for Wake-on-LAN)",
     fieldFullscreen: "Launch directly in fullscreen",
@@ -156,7 +156,7 @@ const I18N = {
     fieldProtocol: "Protokol",
     fieldPort: "Port",
     fieldPath: "Yol / Token (Opsiyonel)",
-    fieldPathPh: "ör. /display/DISPLAY1 veya /t/NCRP5V",
+    fieldPathPh: "ör. /display/DISPLAY1 veya /t/TOKEN",
     fieldMac: "MAC Adresi (Opsiyonel)",
     fieldMacPh: "AA:BB:CC:DD:EE:FF (Wake-on-LAN için)",
     fieldFullscreen: "Bağlanıldığında doğrudan tam ekran başlat",
@@ -1421,6 +1421,8 @@ function buildUpdateBanner(): HTMLElement | null {
 }
 
 function render(): void {
+  // CSS uppercase follows the page language (Turkish turns i into İ).
+  document.documentElement.lang = currentLang;
   const shell = document.createElement("main");
   shell.className = "app-shell";
 
